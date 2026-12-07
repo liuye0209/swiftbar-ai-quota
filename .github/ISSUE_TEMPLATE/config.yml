@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: SwiftBar Official Documentation
+    url: https://github.com/swiftbar/SwiftBar
+    about: Reference for SwiftBar plugin syntax, metadata headers, and troubleshooting

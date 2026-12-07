@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a bug, crash, or SwiftBar rendering issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Privacy Reminder**: Before submitting, please redact any personal usernames, OAuth tokens, CSRF tokens, or raw credential files (`oauth_creds.json`, `auth.json`, `hub_*.json`).
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Problem Description
+      description: Clearly describe what happened and what you expected to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: How can we reproduce this issue?
+      placeholder: |
+        1. Install via scripts/install.sh
+        2. Refresh SwiftBar plugin
+        3. Observe error...
+    validations:
+      required: true
+
+  - type: input
+    id: env-macos
+    attributes:
+      label: macOS Version & Architecture
+      placeholder: "e.g. macOS 15.2 (Apple Silicon)"
+    validations:
+      required: true
+
+  - type: input
+    id: env-swiftbar
+    attributes:
+      label: SwiftBar & Python Version
+      placeholder: "e.g. SwiftBar 2.1.1, Python 3.12 (Homebrew)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Output / Plugin Log
+      description: Output of `env -i HOME="$HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" ~/.swiftbar/ai_quota.2m.sh` or redacted lines from `~/.config/swiftbar-ai-quota/plugin.log`.
+      render: shell
+    validations:
+      required: false

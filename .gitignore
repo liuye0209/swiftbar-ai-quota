@@ -1,0 +1,56 @@
+# --- 1. Sensitive credentials & local environment overrides ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.crt
+*secret*
+*token*.json
+*cred*.json
+oauth_creds.json
+auth.json
+hub_*.json
+
+# --- 2. SwiftBar plugin variables, runtime state, caches & logs ---
+*.vars.json
+swiftbar_token_stats.json
+swiftbar_token_stats.json.bak
+.swiftbar_token_scan_cache.json
+token_stats.json
+token_stats.json.bak
+scan_cache.json
+quota_snapshot.json
+*.tmp.*
+*.log
+logs/
+data/
+cache/
+backups/
+
+# --- 3. Python caches, virtualenvs & build artifacts ---
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# --- 4. macOS & editor artifacts ---
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

@@ -1,0 +1,446 @@
+"""SwiftBar menu protocol rendering and fatal-error fallback output."""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from .config import Config
+from .formatting import (
+    COLOR_ACCENT_BLUE,
+    COLOR_ACCENT_GREEN,
+    COLOR_ACCENT_PURPLE,
+    COLOR_CRITICAL_RED,
+    COLOR_MUTED,
+    COLOR_PRIMARY,
+    COLOR_WARN_ORANGE,
+    FONT_HEADER,
+    FONT_MONO,
+    FONT_MONO_SM,
+    FONT_SUBHEADER,
+    FONT_UI,
+    format_tokens_short,
+    group_icon_and_short,
+    pick_group_headline_pct,
+    progress_bar,
+    quota_text_color,
+    safe_str,
+    safe_tooltip,
+    status_badge,
+    status_dot,
+    title_text_color,
+    window_label,
+)
+from .security import collapse_home_path, escape_swiftbar_param, redact_sensitive_text
+
+
+def format_token_tooltip(period_label: str, bucket: Dict[str, int], extra: str = "") -> str:
+    parts = [
+        f"{period_label} 精确消耗: {bucket['total']:,} tokens",
+        f"输入 {bucket['input']:,}",
+        f"缓存命中 {bucket['cache_read']:,}",
+    ]
+    if bucket["cache_write"] > 0:
+        parts.append(f"缓存写入 {bucket['cache_write']:,}")
+    parts.append(f"输出 {bucket['output']:,}")
+    if bucket["reasoning"] > 0:
+        parts.append(f"思考 {bucket['reasoning']:,}")
+    parts.append(f"请求 {bucket['requests']:,} 次")
+    if extra:
+        parts.append(extra)
+    return safe_tooltip(" · ".join(parts))
+
+
+def render_token_period_submenu(
+    period_title: str,
+    bucket: Dict[str, int],
+    sources: Dict[str, Dict[str, int]],
+    emit: Callable[[str], None] = print,
+    active_days: Optional[int] = None,
+    daily_rows: Optional[List[Tuple[str, Dict[str, int]]]] = None,
+    monthly_rows: Optional[List[Tuple[str, Dict[str, int]]]] = None,
+) -> None:
+    """Render exact token breakdown & history submenus under Today / Month / Year."""
+    total = bucket["total"]
+    inp = bucket["input"]
+    cache_read = bucket["cache_read"]
+    cache_write = bucket["cache_write"]
+    out = bucket["output"]
+    reasoning = bucket["reasoning"]
+    reqs = bucket["requests"]
+
+    total_in_ctx = inp + cache_read + cache_write
+    hit_rate = (cache_read / total_in_ctx * 100.0) if total_in_ctx > 0 else 0.0
+
+    emit(f"--{safe_str(period_title)} 精确明细 | {FONT_SUBHEADER} color={COLOR_ACCENT_PURPLE}")
+    emit(f"--🔢 精确总计  {total:>14,} tokens | {FONT_MONO} color={COLOR_PRIMARY}")
+    emit(f"--📥 新增输入  {inp:>14,} tokens | {FONT_MONO_SM} color={COLOR_MUTED}")
+    if cache_read > 0:
+        emit(
+            f"--⚡ 缓存命中  {cache_read:>14,} tokens  ({hit_rate:4.1f}%) | {FONT_MONO_SM} color={COLOR_ACCENT_GREEN}"
+        )
+    if cache_write > 0:
+        emit(f"--💾 缓存写入  {cache_write:>14,} tokens | {FONT_MONO_SM} color={COLOR_MUTED}")
+    if reasoning > 0:
+        emit(
+            f"--📤 模型输出  {out:>14,} tokens  (含思考 {reasoning:,}) | {FONT_MONO_SM} color={COLOR_MUTED}"
+        )
+    else:
+        emit(f"--📤 模型输出  {out:>14,} tokens | {FONT_MONO_SM} color={COLOR_MUTED}")
+    emit(f"--🔁 请求次数  {reqs:>14,} 次 | {FONT_MONO_SM} color={COLOR_MUTED}")
+
+    if active_days is not None and active_days > 0:
+        avg_day = total // active_days
+        emit(
+            f"--📆 活跃天数  {active_days:>14} 天  (日均 {format_tokens_short(avg_day)}) | {FONT_MONO_SM} color={COLOR_MUTED}"
+        )
+
+    if len(sources) > 1:
+        emit("-----")
+        emit(f"--📦 来源分布 | {FONT_SUBHEADER} color={COLOR_MUTED}")
+        src_labels = {
+            "antigravity": "Antigravity",
+            "codex": "Codex CLI",
+            "gemini_cli": "Gemini CLI",
+            "legacy": "历史存档",
+        }
+        for sn, sb in sorted(sources.items(), key=lambda kv: kv[1]["total"], reverse=True):
+            lbl = safe_str(src_labels.get(sn, sn))
+            pct = (sb["total"] / total * 100.0) if total > 0 else 0.0
+            emit(
+                f"--  {lbl:<12} {format_tokens_short(sb['total']):>7}  ({sb['total']:,} · {pct:4.1f}%) | {FONT_MONO_SM} trim=false color={COLOR_PRIMARY}"
+            )
+
+    if daily_rows:
+        emit("-----")
+        shown = daily_rows[:7]
+        emit(f"--📅 本月每日记录 (近 {len(shown)} 天) | {FONT_SUBHEADER} color={COLOR_MUTED}")
+        max_day = max((b["total"] for _, b in shown), default=0)
+        for day_str, db in shown:
+            rel_pct = (db["total"] / max_day * 100.0) if max_day > 0 else 0.0
+            bar = progress_bar(rel_pct, width=6)
+            short = format_tokens_short(db["total"])
+            emit(
+                f"--  {day_str}  {bar}  {short:>7}  ({db['total']:,}) | {FONT_MONO_SM} trim=false color={COLOR_PRIMARY}"
+            )
+
+    if monthly_rows:
+        emit("-----")
+        emit(f"--🗓️ 本年各月汇总 ({len(monthly_rows)} 个月) | {FONT_SUBHEADER} color={COLOR_MUTED}")
+        max_mon = max((b["total"] for _, b in monthly_rows), default=0)
+        for ym_str, mb in monthly_rows[:12]:
+            rel_pct = (mb["total"] / max_mon * 100.0) if max_mon > 0 else 0.0
+            bar = progress_bar(rel_pct, width=6)
+            short = format_tokens_short(mb["total"])
+            emit(
+                f"--  {ym_str}     {bar}  {short:>7}  ({mb['total']:,}) | {FONT_MONO_SM} trim=false color={COLOR_PRIMARY}"
+            )
+
+
+def render_quota_section(
+    cfg: Config,
+    ag: Optional[Dict[str, Any]],
+    gemini_cli: Optional[Dict[str, Any]],
+    codex: Optional[Dict[str, Any]],
+    min_headline: Optional[float],
+    emit: Callable[[str], None] = print,
+) -> None:
+    # --- Card 2: Antigravity Quota ---
+    if cfg.enable_antigravity:
+        if ag:
+            badge = status_badge(min_headline)
+            cache_tag = f" · 缓存于 {ag['cached_at']}" if ag.get("cached") else ""
+            emit(
+                f"⚡ Antigravity 实时配额 · {safe_str(ag['plan_name'])}{cache_tag}  ({badge}) | {FONT_HEADER} color={COLOR_ACCENT_BLUE}"
+            )
+            if ag.get("groups"):
+                for g in ag["groups"]:
+                    icon, short = group_icon_and_short(g["name"])
+                    emit(f"{icon} {safe_str(short)} 配额池 | {FONT_SUBHEADER} color={COLOR_PRIMARY}")
+                    for b in g["buckets"]:
+                        w_lbl = window_label(b["window"])
+                        pct = b["pct"]
+                        pct_txt = f"{pct:5.1f}%" if pct is not None else "  N/A "
+                        used_txt = f"已用 {max(0.0, 100.0 - pct):.1f}%" if pct is not None else "状态未知"
+                        dot = status_dot(pct)
+                        bar = progress_bar(pct, width=10)
+                        col = quota_text_color(pct)
+                        tip = safe_tooltip(
+                            f"{short} {w_lbl} · 剩余 {pct_txt.strip()} ({used_txt}) · 重置: {b['reset_str']}"
+                        )
+                        emit(
+                            f'  {dot} {w_lbl}  {bar}  {pct_txt}  ⏱ {safe_str(b["reset_str"])} | {FONT_MONO} trim=false color={col} tooltip="{tip}"'
+                        )
+
+            if ag.get("credits"):
+                cr = ag["credits"]
+                pct = cr["pct"]
+                dot = status_dot(pct)
+                bar = progress_bar(pct, width=10)
+                col = quota_text_color(pct)
+                used_cr = max(0, cr["monthly"] - cr["available"])
+                tip = safe_tooltip(
+                    f"Prompt Credits · 剩余 {cr['available']:,} / {cr['monthly']:,} (已用 {used_cr:,}, 占比 {100.0 - pct:.1f}%)"
+                )
+                emit("---")
+                emit(f"💎 Prompt Credits 积分 | {FONT_SUBHEADER} color={COLOR_PRIMARY}")
+                emit(
+                    f'  {dot} 月度余量  {bar}  {pct:5.1f}%  ({cr["available"]:,}/{cr["monthly"]:,}) | {FONT_MONO} trim=false color={col} tooltip="{tip}"'
+                )
+
+            if ag.get("models"):
+                emit("---")
+                emit(f"📋 模型额度明细 ({len(ag['models'])} 个) | {FONT_SUBHEADER} color={COLOR_MUTED}")
+                for m in ag["models"]:
+                    pct = m["pct"]
+                    pct_txt = f"{pct:5.1f}%" if pct is not None else "  N/A "
+                    used_txt = f"已用 {max(0.0, 100.0 - pct):.1f}%" if pct is not None else "未知"
+                    dot = status_dot(pct)
+                    bar = progress_bar(pct, width=8)
+                    col = quota_text_color(pct)
+                    label = safe_str(m.get("label") or "Unknown")
+                    tip = safe_tooltip(f"{label} · 剩余 {pct_txt.strip()} ({used_txt}) · 重置: {m['reset_str']}")
+                    emit(
+                        f'--{dot} {label:<28} {bar}  {pct_txt}  ⏱ {safe_str(m["reset_str"])} | {FONT_MONO} color={col} tooltip="{tip}"'
+                    )
+        else:
+            emit(f"⚡ Antigravity 未运行或未连接 | {FONT_HEADER} color={COLOR_WARN_ORANGE}")
+            emit(f"--请打开 Antigravity / Antigravity IDE 后刷新 | {FONT_UI} color={COLOR_MUTED}")
+    else:
+        emit(f"⚡ Antigravity · 已在配置中禁用 | {FONT_UI} color={COLOR_MUTED}")
+
+    # --- Card 3: Gemini CLI OAuth (if enabled & present) ---
+    if cfg.enable_gemini_oauth and gemini_cli and gemini_cli.get("buckets"):
+        emit("---")
+        cache_tag = f" · 缓存于 {gemini_cli['cached_at']}" if gemini_cli.get("cached") else ""
+        emit(f"♊ Gemini CLI OAuth{cache_tag} | {FONT_SUBHEADER} color={COLOR_ACCENT_BLUE}")
+        for b in gemini_cli["buckets"]:
+            pct = b["pct"]
+            pct_txt = f"{pct:5.1f}%" if pct is not None else "  N/A "
+            col = quota_text_color(pct)
+            tip = safe_tooltip(f"Gemini CLI {b['label']} · 剩余 {pct_txt.strip()} · 重置: {b['reset_str']}")
+            emit(
+                f'  {status_dot(pct)} {safe_str(b["label"]):<22} {progress_bar(pct, 8)}  {pct_txt}  ⏱ {safe_str(b["reset_str"])} | {FONT_MONO} trim=false color={col} tooltip="{tip}"'
+            )
+
+    # --- Card 4: Codex CLI (if enabled) ---
+    if cfg.enable_codex:
+        if codex:
+            emit("---")
+            if codex.get("status") == "ok":
+                plan = safe_str(str(codex.get("plan", "Codex")))
+                cache_tag = f" · 缓存于 {codex['cached_at']}" if codex.get("cached") else ""
+                emit(f"⚡ Codex CLI · {plan}{cache_tag} | {FONT_SUBHEADER} color={COLOR_ACCENT_GREEN}")
+                for w in codex.get("windows") or []:
+                    w_lbl = window_label(w["window"])
+                    pct = w["pct"]
+                    col = quota_text_color(pct)
+                    tip = safe_tooltip(
+                        f"Codex {w_lbl} · 剩余 {pct:.1f}% (已用 {max(0.0, 100.0 - pct):.1f}%) · 重置: {w['reset_str']}"
+                    )
+                    emit(
+                        f'  {status_dot(pct)} {w_lbl}  {progress_bar(pct, 10)}  {pct:5.1f}%  ⏱ {safe_str(w["reset_str"])} | {FONT_MONO} trim=false color={col} tooltip="{tip}"'
+                    )
+                if codex.get("fallback_error"):
+                    fb = safe_str(redact_sensitive_text(str(codex["fallback_error"]), cfg.home, max_len=60))
+                    emit(f"--实时拉取失败 ({fb})，当前展示缓存快照 | {FONT_UI} color={COLOR_MUTED}")
+            elif codex.get("status") == "api_key_only":
+                emit(f"⚡ Codex CLI · API Key 模式 (无订阅配额) | {FONT_UI} color={COLOR_MUTED}")
+            else:
+                err = safe_str(redact_sensitive_text(str(codex.get("error", "未知错误")), cfg.home, max_len=80))
+                emit(f"⚡ Codex CLI 读取失败: {err} | {FONT_UI} color={COLOR_WARN_ORANGE}")
+        else:
+            emit("---")
+            display_auth = collapse_home_path(cfg.codex_auth_path, cfg.home)
+            emit(f"⚡ Codex CLI · 未检测到 {safe_str(display_auth)} | {FONT_MONO_SM} color={COLOR_MUTED}")
+
+
+def compute_headline_summary(
+    ag: Optional[Dict[str, Any]],
+    gemini_cli: Optional[Dict[str, Any]],
+    codex: Optional[Dict[str, Any]],
+) -> Tuple[List[str], Optional[float]]:
+    quota_parts: List[str] = []
+    min_headline: Optional[float] = None
+
+    if ag and ag.get("groups"):
+        for g in ag["groups"]:
+            icon, _ = group_icon_and_short(g["name"])
+            pct = pick_group_headline_pct(g)
+            if pct is not None:
+                quota_parts.append(f"{icon}{pct:.0f}%")
+                min_headline = pct if min_headline is None else min(min_headline, pct)
+    elif ag and ag.get("models"):
+        gem_pcts = [
+            m["pct"]
+            for m in ag["models"]
+            if "gemini" in str(m.get("label") or "").lower() and m.get("pct") is not None
+        ]
+        cla_pcts = [
+            m["pct"]
+            for m in ag["models"]
+            if "claude" in str(m.get("label") or "").lower() and m.get("pct") is not None
+        ]
+        if gem_pcts:
+            p = min(gem_pcts)
+            quota_parts.append(f"♊{p:.0f}%")
+            min_headline = p if min_headline is None else min(min_headline, p)
+        if cla_pcts:
+            p = min(cla_pcts)
+            quota_parts.append(f"🤖{p:.0f}%")
+            min_headline = p if min_headline is None else min(min_headline, p)
+    elif gemini_cli and gemini_cli.get("buckets"):
+        pcts = [b["pct"] for b in gemini_cli["buckets"] if b.get("pct") is not None]
+        if pcts:
+            p = min(pcts)
+            quota_parts.append(f"♊{p:.0f}%")
+            min_headline = p if min_headline is None else min(min_headline, p)
+
+    if codex and codex.get("status") == "ok" and codex.get("windows"):
+        w_map = {w["window"]: w["pct"] for w in codex["windows"] if w.get("pct") is not None}
+        if w_map:
+            c_pct = 0.0 if w_map.get("weekly") == 0.0 else w_map.get("5h", min(w_map.values()))
+            quota_parts.append(f"⚡{c_pct:.0f}%")
+            min_headline = c_pct if min_headline is None else min(min_headline, c_pct)
+
+    return quota_parts, min_headline
+
+
+def render_dashboard(
+    cfg: Config,
+    now_local: datetime,
+    token_stats: Dict[str, Any],
+    ag: Optional[Dict[str, Any]],
+    gemini_cli: Optional[Dict[str, Any]],
+    codex: Optional[Dict[str, Any]],
+    warnings: Optional[List[str]] = None,
+    emit: Callable[[str], None] = print,
+) -> None:
+    quota_parts, min_headline = compute_headline_summary(ag, gemini_cli, codex)
+
+    # --- Menu Bar Title Line (before ---) ---
+    today_tok_short = format_tokens_short(token_stats["today"]["total"])
+    dot = status_dot(min_headline)
+    quota_str = " ".join(quota_parts) if quota_parts else "--"
+    title_text = f"{dot} {today_tok_short} · {quota_str}"
+    t_color = title_text_color(min_headline)
+    title_tip = safe_tooltip(
+        f"今日 Token: {token_stats['today']['total']:,} · 本月: {token_stats['month']['total']:,} · 本年: {token_stats['year']['total']:,}"
+    )
+    emit(f'{safe_str(title_text)} | {FONT_MONO} color={t_color} tooltip="{title_tip}"')
+    emit("---")
+
+    if warnings:
+        for w in warnings:
+            emit(f"⚠️ {safe_str(redact_sensitive_text(w, cfg.home, max_len=100))} | {FONT_UI} color={COLOR_WARN_ORANGE}")
+        emit("---")
+
+    # --- Card 1: Token Analytics (Today / This Month / This Year) ---
+    emit(f"📊 Token 消耗统计 · 时间维度 | {FONT_HEADER} color={COLOR_ACCENT_PURPLE}")
+
+    today_b = token_stats["today"]
+    month_b = token_stats["month"]
+    year_b = token_stats["year"]
+
+    today_short = format_tokens_short(today_b["total"])
+    today_tip = format_token_tooltip(f"今日 ({token_stats['today_key']})", today_b)
+    emit(
+        f'  📅 今日  Today  │ {today_short:>7}  · {today_b["requests"]:>6,} 次 | {FONT_MONO} trim=false color={COLOR_PRIMARY} tooltip="{today_tip}"'
+    )
+    render_token_period_submenu(
+        f"📅 今日 ({token_stats['today_key']})",
+        today_b,
+        token_stats["today_sources"],
+        emit=emit,
+    )
+
+    month_short = format_tokens_short(month_b["total"])
+    month_days_cnt = len(token_stats["month_days"])
+    month_tip = format_token_tooltip(
+        f"本月 ({token_stats['month_prefix']})",
+        month_b,
+        extra=f"活跃 {month_days_cnt} 天",
+    )
+    emit(
+        f'  📅 本月  Month  │ {month_short:>7}  · {month_b["requests"]:>6,} 次 | {FONT_MONO} trim=false color={COLOR_PRIMARY} tooltip="{month_tip}"'
+    )
+    render_token_period_submenu(
+        f"📅 本月 ({token_stats['month_prefix']})",
+        month_b,
+        token_stats["month_sources"],
+        emit=emit,
+        active_days=month_days_cnt,
+        daily_rows=token_stats["month_days"],
+    )
+
+    year_short = format_tokens_short(year_b["total"])
+    year_days_cnt = token_stats["year_active_days"]
+    year_tip = format_token_tooltip(
+        f"本年 ({token_stats['year_prefix']})",
+        year_b,
+        extra=f"活跃 {year_days_cnt} 天",
+    )
+    emit(
+        f'  📅 本年  Year   │ {year_short:>7}  · {year_b["requests"]:>6,} 次 | {FONT_MONO} trim=false color={COLOR_PRIMARY} tooltip="{year_tip}"'
+    )
+    render_token_period_submenu(
+        f"📅 本年 ({token_stats['year_prefix']})",
+        year_b,
+        token_stats["year_sources"],
+        emit=emit,
+        active_days=year_days_cnt,
+        monthly_rows=token_stats["year_months"],
+    )
+
+    emit("---")
+
+    # --- Cards 2-4: Real-time Quotas ---
+    render_quota_section(cfg, ag, gemini_cli, codex, min_headline, emit=emit)
+
+    # --- Footer & Quick Actions (privacy-safe tooltips, shell=/usr/bin/open) ---
+    emit("---")
+    local_time_str = now_local.strftime("%H:%M:%S")
+    src_note = f" · {safe_str(ag['source'])}" if (cfg.debug_mode and ag and ag.get("source")) else ""
+    emit(f"🕒 更新于 {local_time_str}{src_note} | {FONT_MONO_SM} color={COLOR_MUTED}")
+    emit(f"🔄 立即刷新 | refresh=true {FONT_UI}")
+
+    stats_display = safe_tooltip(collapse_home_path(cfg.stats_path, cfg.home))
+    stats_param = escape_swiftbar_param(cfg.stats_path)
+    emit(
+        f'📂 打开统计数据文件 | shell=/usr/bin/open param1=-t param2="{stats_param}" terminal=false {FONT_UI} tooltip="{stats_display}"'
+    )
+    emit(
+        f'📁 在访达中显示数据文件 | shell=/usr/bin/open param1=-R param2="{stats_param}" terminal=false {FONT_UI} tooltip="{stats_display}"'
+    )
+    if os.path.isfile(cfg.ide_settings_path):
+        ide_display = safe_tooltip(collapse_home_path(cfg.ide_settings_path, cfg.home))
+        ide_param = escape_swiftbar_param(cfg.ide_settings_path)
+        emit(
+            f'⚙️ 打开 Antigravity IDE 设置 | shell=/usr/bin/open param1=-t param2="{ide_param}" terminal=false {FONT_UI} tooltip="{ide_display}"'
+        )
+    if cfg.debug_mode and os.path.isfile(cfg.log_path):
+        log_display = safe_tooltip(collapse_home_path(cfg.log_path, cfg.home))
+        log_param = escape_swiftbar_param(cfg.log_path)
+        emit(
+            f'📋 查看运行日志 | shell=/usr/bin/open param1=-t param2="{log_param}" terminal=false {FONT_UI} tooltip="{log_display}"'
+        )
+
+
+def render_fatal_fallback(
+    err_summary: str,
+    log_path: str,
+    home: str,
+    emit: Callable[[str], None] = print,
+) -> None:
+    """Guaranteed-valid SwiftBar menu output when an unexpected top-level error occurs."""
+    safe_err = safe_str(redact_sensitive_text(err_summary, home=home, max_len=120))
+    log_display = safe_tooltip(collapse_home_path(log_path, home))
+    log_param = escape_swiftbar_param(log_path)
+    emit(f"⚠️ AI Quota 异常 | {FONT_MONO} color={COLOR_CRITICAL_RED}")
+    emit("---")
+    emit(f"运行异常: {safe_err} | {FONT_UI} color={COLOR_CRITICAL_RED}")
+    emit(f"🔄 立即刷新 | refresh=true {FONT_UI}")
+    emit(
+        f'📋 查看本地错误日志 | shell=/usr/bin/open param1=-t param2="{log_param}" terminal=false {FONT_UI} tooltip="{log_display}"'
+    )

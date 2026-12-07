@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  schedule:
+    # Weekly scheduled health check (Mondays 03:00 UTC) to prevent bitrot
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-tests:
+    name: Python ${{ matrix.python-version }} Tests
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install pytest
+        run: python -m pip install --upgrade pip pytest
+
+      - name: Python syntax check
+        run: python -B -m compileall -q src tests
+
+      - name: Verify executable permissions hygiene
+        run: |
+          test -x plugin/ai_quota.2m.sh
+          test -x scripts/install.sh
+          test -x scripts/uninstall.sh
+          BAD_PY="$(find src -type f -name '*.py' -perm /111)"
+          if [ -n "$BAD_PY" ]; then
+            echo "Unexpected executable Python module(s) under src/:"
+            echo "$BAD_PY"
+            exit 1
+          fi
+
+      - name: Run unit tests (pytest)
+        run: pytest
+
+  shell-lint:
+    name: ShellCheck & Minimal-ENV Smoke
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Bash syntax check
+        run: bash -n plugin/ai_quota.2m.sh scripts/install.sh scripts/uninstall.sh
+
+      - name: Run ShellCheck
+        run: shellcheck -S warning plugin/ai_quota.2m.sh scripts/install.sh scripts/uninstall.sh
+
+      - name: Minimal-PATH GUI smoke test
+        run: |
+          TMP_HOME="$(mktemp -d)"
+          trap 'rm -rf "$TMP_HOME"' EXIT
+          OUTPUT="$(env -i HOME="$TMP_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" ./plugin/ai_quota.2m.sh)"
+          printf '%s\n' "$OUTPUT" | head -n 10
+          printf '%s\n' "$OUTPUT" | grep -q '^---$'
+          printf '%s\n' "$OUTPUT" | grep -q 'refresh=true'
+
+  macos-smoke:
+    name: macOS Native Smoke Test
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify shell syntax & Python tests on macOS
+        run: |
+          bash -n plugin/ai_quota.2m.sh scripts/install.sh scripts/uninstall.sh
+          python3 -B -m compileall -q src tests
+          PYTHONPATH=src python3 -B -m unittest discover -s tests -v
+
+      - name: Minimal GUI PATH smoke test on macOS
+        run: |
+          TMP_HOME="$(mktemp -d)"
+          trap 'rm -rf "$TMP_HOME"' EXIT
+          OUTPUT="$(env -i HOME="$TMP_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" ./plugin/ai_quota.2m.sh)"
+          printf '%s\n' "$OUTPUT" | head -n 10
+          printf '%s\n' "$OUTPUT" | grep -q '^---$'
+          printf '%s\n' "$OUTPUT" | grep -q 'refresh=true'
