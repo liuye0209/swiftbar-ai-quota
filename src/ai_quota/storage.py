@@ -19,6 +19,7 @@ from .security import atomic_write_json
 
 
 SNAPSHOT_MAX_AGE_SEC = 24 * 3600
+STATS_VERSION = 2
 
 
 def empty_bucket() -> Dict[str, int]:
@@ -82,6 +83,10 @@ def sync_and_aggregate_token_stats(cfg: Config, now_local: datetime) -> Dict[str
     (migrating legacy stats if present), and compute Today / Month / Year totals.
     """
     store, migrated = load_persisted_stats(cfg)
+    try:
+        stored_version = int(store.get("version") or 1)
+    except (TypeError, ValueError):
+        stored_version = 1
     stored_daily: Dict[str, Any] = store.get("daily", {})
 
     merged_daily: Dict[str, Dict[str, Any]] = {}
@@ -112,7 +117,11 @@ def sync_and_aggregate_token_stats(cfg: Config, now_local: datetime) -> Dict[str
             clean_live = sanitize_bucket(live_bucket)
             day_obj = merged_daily.setdefault(day_key, {"sources": {}})
             existing = day_obj["sources"].get(src_name)
-            if existing is None or clean_live["total"] >= existing["total"]:
+            if (
+                existing is None
+                or clean_live["total"] >= existing["total"]
+                or (stored_version < STATS_VERSION and clean_live["requests"] >= existing["requests"])
+            ):
                 day_obj["sources"][src_name] = clean_live
 
     final_daily: Dict[str, Dict[str, Any]] = {}
@@ -171,7 +180,7 @@ def sync_and_aggregate_token_stats(cfg: Config, now_local: datetime) -> Dict[str
                 add_bucket(year_sources.setdefault(sn, empty_bucket()), sb)
 
     persisted_payload = {
-        "version": 1,
+        "version": STATS_VERSION,
         "updated_at": now_local.isoformat(timespec="seconds"),
         "summary": {
             "today": {"date": today_key, **today_agg},
@@ -184,6 +193,7 @@ def sync_and_aggregate_token_stats(cfg: Config, now_local: datetime) -> Dict[str
     old_summary = store.get("summary") if isinstance(store, dict) else None
     should_write = (
         migrated
+        or stored_version != STATS_VERSION
         or not os.path.isfile(cfg.stats_path)
         or not isinstance(old_summary, dict)
         or (old_summary.get("today") or {}).get("date") != today_key
@@ -224,8 +234,11 @@ def _serialize_ag(ag: Dict[str, Any]) -> Dict[str, Any]:
         "groups": [
             {
                 "name": g.get("name", "Unknown"),
+                "description": g.get("description", ""),
+                "models": list(g.get("models") or []),
                 "buckets": [
                     {
+                        "bucket_id": b.get("bucket_id", ""),
                         "window": b.get("window", "unknown"),
                         "display_name": b.get("display_name", ""),
                         "pct": b.get("pct"),
@@ -240,6 +253,7 @@ def _serialize_ag(ag: Dict[str, Any]) -> Dict[str, Any]:
             {
                 "id": m.get("id", ""),
                 "label": m.get("label", "Unknown"),
+                "pool": m.get("pool", ""),
                 "pct": m.get("pct"),
                 "reset_iso": _dt_to_iso(m.get("reset_dt")),
             }
@@ -255,19 +269,26 @@ def _deserialize_ag(raw: Dict[str, Any], saved_dt: datetime, now_utc: datetime) 
         for b in g.get("buckets") or []:
             rdt = parse_iso_utc(b.get("reset_iso"))
             buckets.append({
+                "bucket_id": b.get("bucket_id", ""),
                 "window": b.get("window", "unknown"),
                 "display_name": b.get("display_name", ""),
                 "pct": b.get("pct"),
                 "reset_dt": rdt,
                 "reset_str": format_countdown(rdt, now_utc),
             })
-        groups.append({"name": g.get("name", "Unknown"), "buckets": buckets})
+        groups.append({
+            "name": g.get("name", "Unknown"),
+            "description": g.get("description", ""),
+            "models": list(g.get("models") or []),
+            "buckets": buckets,
+        })
     models = []
     for m in raw.get("models") or []:
         rdt = parse_iso_utc(m.get("reset_iso"))
         models.append({
             "id": m.get("id", ""),
             "label": m.get("label", "Unknown"),
+            "pool": m.get("pool", ""),
             "pct": m.get("pct"),
             "reset_dt": rdt,
             "reset_str": format_countdown(rdt, now_utc),
@@ -288,6 +309,7 @@ def _serialize_gemini(gem: Dict[str, Any]) -> Dict[str, Any]:
         "buckets": [
             {
                 "label": b.get("label", "gemini"),
+                "pool": b.get("pool", ""),
                 "pct": b.get("pct"),
                 "reset_iso": _dt_to_iso(b.get("reset_dt")),
             }
@@ -302,6 +324,7 @@ def _deserialize_gemini(raw: Dict[str, Any], saved_dt: datetime, now_utc: dateti
         rdt = parse_iso_utc(b.get("reset_iso"))
         buckets.append({
             "label": b.get("label", "gemini"),
+            "pool": b.get("pool", ""),
             "pct": b.get("pct"),
             "reset_dt": rdt,
             "reset_str": format_countdown(rdt, now_utc),
@@ -313,34 +336,64 @@ def _deserialize_gemini(raw: Dict[str, Any], saved_dt: datetime, now_utc: dateti
     }
 
 
-def _serialize_codex(codex: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "plan": codex.get("plan", "Codex"),
-        "windows": [
-            {
-                "window": w.get("window", "5h"),
-                "pct": w.get("pct"),
-                "reset_iso": _dt_to_iso(w.get("reset_dt")),
-            }
-            for w in codex.get("windows") or []
-        ],
-    }
+def _serialize_codex_windows(windows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "window": w.get("window", "5h"),
+            "pct": w.get("pct"),
+            "reset_iso": _dt_to_iso(w.get("reset_dt")),
+        }
+        for w in windows or []
+    ]
 
 
-def _deserialize_codex(raw: Dict[str, Any], saved_dt: datetime, now_utc: datetime) -> Dict[str, Any]:
-    windows = []
-    for w in raw.get("windows") or []:
+def _deserialize_codex_windows(
+    raw_windows: List[Dict[str, Any]], now_utc: datetime
+) -> List[Dict[str, Any]]:
+    out = []
+    for w in raw_windows or []:
         rdt = parse_iso_utc(w.get("reset_iso"))
-        windows.append({
+        out.append({
             "window": w.get("window", "5h"),
             "pct": w.get("pct"),
             "reset_dt": rdt,
             "reset_str": format_countdown(rdt, now_utc),
         })
+    return out
+
+
+def _serialize_codex(codex: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "plan": codex.get("plan", "Codex"),
+        "windows": _serialize_codex_windows(codex.get("windows") or []),
+        "additional_pools": [
+            {
+                "name": p.get("name", "Extra"),
+                "windows": _serialize_codex_windows(p.get("windows") or []),
+            }
+            for p in codex.get("additional_pools") or []
+        ],
+        "code_review_windows": _serialize_codex_windows(codex.get("code_review_windows") or []),
+    }
+
+
+def _deserialize_codex(raw: Dict[str, Any], saved_dt: datetime, now_utc: datetime) -> Dict[str, Any]:
+    additional_pools = []
+    for p in raw.get("additional_pools") or []:
+        if not isinstance(p, dict):
+            continue
+        wins = _deserialize_codex_windows(p.get("windows") or [], now_utc)
+        if wins:
+            additional_pools.append({
+                "name": p.get("name", "Extra"),
+                "windows": wins,
+            })
     return {
         "status": "ok",
         "plan": raw.get("plan", "Codex"),
-        "windows": windows,
+        "windows": _deserialize_codex_windows(raw.get("windows") or [], now_utc),
+        "additional_pools": additional_pools,
+        "code_review_windows": _deserialize_codex_windows(raw.get("code_review_windows") or [], now_utc),
         "cached": True,
         "cached_at": saved_dt.astimezone().strftime("%H:%M"),
     }

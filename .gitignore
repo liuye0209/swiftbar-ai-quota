@@ -22,6 +22,12 @@ token_stats.json
 token_stats.json.bak
 scan_cache.json
 quota_snapshot.json
+*.sqlite
+*.sqlite-*
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
 *.tmp.*
 *.log
 logs/

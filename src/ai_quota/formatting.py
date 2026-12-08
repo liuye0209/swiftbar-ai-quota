@@ -164,6 +164,15 @@ def resolve_remaining_fraction(obj: Optional[Dict[str, Any]], reset_raw: Optiona
             return max(0.0, min(1.0, val))
         except (TypeError, ValueError):
             return None
+    rem_amt = obj.get("remainingAmount")
+    if rem_amt is None:
+        rem_amt = obj.get("remaining_amount")
+    if rem_amt is not None:
+        try:
+            if float(rem_amt) <= 0:
+                return 0.0
+        except (TypeError, ValueError):
+            pass
     dt = parse_iso_utc(reset_raw)
     if dt is None or dt.timestamp() <= 0:
         return 1.0
@@ -188,30 +197,47 @@ def safe_tooltip(text: str) -> str:
 
 
 def pick_group_headline_pct(group: Dict[str, Any]) -> Optional[float]:
-    b_map = {b["window"]: b["pct"] for b in group.get("buckets") or [] if b.get("pct") is not None}
-    if not b_map:
+    """Return the binding bottleneck remaining percentage across all windows in a quota pool."""
+    pcts = [
+        float(b["pct"])
+        for b in group.get("buckets") or []
+        if b.get("pct") is not None
+    ]
+    if not pcts:
         return None
-    if b_map.get("weekly") == 0.0:
-        return 0.0
-    if "5h" in b_map:
-        return b_map["5h"]
-    return min(b_map.values())
+    return min(pcts)
 
 
 def group_icon_and_short(name: str) -> Tuple[str, str]:
-    clean = str(name or "Unknown")
-    low = clean.lower()
-    if "claude" in low or "gpt" in low:
+    clean = str(name or "Unknown").strip() or "Unknown"
+    stripped = re.sub(r"\s+models$", "", clean, flags=re.IGNORECASE).strip() or clean
+    low = stripped.lower()
+    has_claude = "claude" in low
+    has_gpt = "gpt" in low
+    has_gemini = "gemini" in low
+
+    if has_claude and has_gpt:
         return "🤖", "Claude / GPT"
-    if "gemini" in low:
-        return "♊", "Gemini"
-    return "✨", clean.replace(" Models", "").replace(" models", "")
+    if has_claude:
+        return "🤖", stripped
+    if has_gpt:
+        return "🤖", stripped
+    if has_gemini:
+        return "♊", stripped
+    return "✨", stripped
 
 
 def window_label(window: str) -> str:
-    """Use uniform 2-ASCII + space + 2-CJK labels so Menlo columns align cleanly."""
-    if window == "5h":
+    """Use uniform compact labels so Menlo columns align cleanly."""
+    w = str(window or "unknown").strip().lower()
+    if w == "5h":
         return "5h 滚动"
-    if window == "weekly":
+    if w in ("weekly", "7d"):
         return "7d 周额"
+    if w in ("daily", "24h", "1d"):
+        return "1d 日额"
+    if w in ("monthly", "30d"):
+        return "30d 月额"
+    if re.match(r"^\d+[hd]$", w):
+        return f"{w} 窗口"
     return f"{str(window)[:5]:<5}"

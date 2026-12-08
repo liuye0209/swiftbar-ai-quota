@@ -138,6 +138,28 @@ def render_token_period_submenu(
             )
 
 
+def _ag_own_min_pct(ag: Dict[str, Any]) -> Optional[float]:
+    pcts: List[float] = []
+    for g in ag.get("groups") or []:
+        p = pick_group_headline_pct(g)
+        if p is not None:
+            pcts.append(p)
+    if not pcts:
+        for m in ag.get("models") or []:
+            if m.get("pct") is not None:
+                pcts.append(float(m["pct"]))
+    return min(pcts) if pcts else None
+
+
+def _short_pool_tag(short_name: str) -> str:
+    """Compact suffix for disambiguating menu-bar pools that share the same icon."""
+    s = short_name.strip()
+    for prefix in ("Gemini ", "Claude ", "GPT "):
+        if s.lower().startswith(prefix.lower()) and len(s) > len(prefix):
+            return s[len(prefix):].strip()
+    return s
+
+
 def render_quota_section(
     cfg: Config,
     ag: Optional[Dict[str, Any]],
@@ -149,7 +171,8 @@ def render_quota_section(
     # --- Card 2: Antigravity Quota ---
     if cfg.enable_antigravity:
         if ag:
-            badge = status_badge(min_headline)
+            ag_min = _ag_own_min_pct(ag)
+            badge = status_badge(ag_min if ag_min is not None else min_headline)
             cache_tag = f" · 缓存于 {ag['cached_at']}" if ag.get("cached") else ""
             emit(
                 f"⚡ Antigravity 实时配额 · {safe_str(ag['plan_name'])}{cache_tag}  ({badge}) | {FONT_HEADER} color={COLOR_ACCENT_BLUE}"
@@ -157,7 +180,13 @@ def render_quota_section(
             if ag.get("groups"):
                 for g in ag["groups"]:
                     icon, short = group_icon_and_short(g["name"])
-                    emit(f"{icon} {safe_str(short)} 配额池 | {FONT_SUBHEADER} color={COLOR_PRIMARY}")
+                    members = g.get("models") or []
+                    tip_attr = (
+                        f' tooltip="{safe_tooltip("包含模型: " + ", ".join(str(x) for x in members))}"'
+                        if members
+                        else ""
+                    )
+                    emit(f"{icon} {safe_str(short)} 配额池 | {FONT_SUBHEADER} color={COLOR_PRIMARY}{tip_attr}")
                     for b in g["buckets"]:
                         w_lbl = window_label(b["window"])
                         pct = b["pct"]
@@ -200,7 +229,10 @@ def render_quota_section(
                     bar = progress_bar(pct, width=8)
                     col = quota_text_color(pct)
                     label = safe_str(m.get("label") or "Unknown")
-                    tip = safe_tooltip(f"{label} · 剩余 {pct_txt.strip()} ({used_txt}) · 重置: {m['reset_str']}")
+                    pool_txt = f" · 配额池: {m['pool']}" if m.get("pool") else ""
+                    tip = safe_tooltip(
+                        f"{label} · 剩余 {pct_txt.strip()} ({used_txt}) · 重置: {m['reset_str']}{pool_txt}"
+                    )
                     emit(
                         f'--{dot} {label:<28} {bar}  {pct_txt}  ⏱ {safe_str(m["reset_str"])} | {FONT_MONO} color={col} tooltip="{tip}"'
                     )
@@ -242,6 +274,28 @@ def render_quota_section(
                     emit(
                         f'  {status_dot(pct)} {w_lbl}  {progress_bar(pct, 10)}  {pct:5.1f}%  ⏱ {safe_str(w["reset_str"])} | {FONT_MONO} trim=false color={col} tooltip="{tip}"'
                     )
+                for pool in codex.get("additional_pools") or []:
+                    p_name = safe_str(pool.get("name") or "Extra")
+                    for w in pool.get("windows") or []:
+                        w_lbl = window_label(w["window"])
+                        pct = w["pct"]
+                        col = quota_text_color(pct)
+                        tip = safe_tooltip(
+                            f"Codex {p_name} {w_lbl} · 剩余 {pct:.1f}% (已用 {max(0.0, 100.0 - pct):.1f}%) · 重置: {w['reset_str']}"
+                        )
+                        emit(
+                            f'  {status_dot(pct)} {p_name} ({w_lbl})  {progress_bar(pct, 8)}  {pct:5.1f}%  ⏱ {safe_str(w["reset_str"])} | {FONT_MONO_SM} trim=false color={col} tooltip="{tip}"'
+                        )
+                for w in codex.get("code_review_windows") or []:
+                    w_lbl = window_label(w["window"])
+                    pct = w["pct"]
+                    col = quota_text_color(pct)
+                    tip = safe_tooltip(
+                        f"Codex Code Review {w_lbl} · 剩余 {pct:.1f}% (已用 {max(0.0, 100.0 - pct):.1f}%) · 重置: {w['reset_str']}"
+                    )
+                    emit(
+                        f'  {status_dot(pct)} Review ({w_lbl})  {progress_bar(pct, 8)}  {pct:5.1f}%  ⏱ {safe_str(w["reset_str"])} | {FONT_MONO_SM} trim=false color={col} tooltip="{tip}"'
+                    )
                 if codex.get("fallback_error"):
                     fb = safe_str(redact_sensitive_text(str(codex["fallback_error"]), cfg.home, max_len=60))
                     emit(f"--实时拉取失败 ({fb})，当前展示缓存快照 | {FONT_UI} color={COLOR_MUTED}")
@@ -265,42 +319,65 @@ def compute_headline_summary(
     min_headline: Optional[float] = None
 
     if ag and ag.get("groups"):
+        entries: List[Tuple[str, str, float]] = []
+        icon_counts: Dict[str, int] = {}
         for g in ag["groups"]:
-            icon, _ = group_icon_and_short(g["name"])
+            icon, short = group_icon_and_short(g["name"])
             pct = pick_group_headline_pct(g)
             if pct is not None:
-                quota_parts.append(f"{icon}{pct:.0f}%")
+                entries.append((icon, short, pct))
+                icon_counts[icon] = icon_counts.get(icon, 0) + 1
                 min_headline = pct if min_headline is None else min(min_headline, pct)
+        for icon, short, pct in entries:
+            if icon_counts.get(icon, 0) > 1:
+                tag = _short_pool_tag(short)
+                quota_parts.append(f"{icon}{tag} {pct:.0f}%")
+            else:
+                quota_parts.append(f"{icon}{pct:.0f}%")
     elif ag and ag.get("models"):
-        gem_pcts = [
-            m["pct"]
-            for m in ag["models"]
-            if "gemini" in str(m.get("label") or "").lower() and m.get("pct") is not None
-        ]
-        cla_pcts = [
-            m["pct"]
-            for m in ag["models"]
-            if "claude" in str(m.get("label") or "").lower() and m.get("pct") is not None
-        ]
-        if gem_pcts:
-            p = min(gem_pcts)
-            quota_parts.append(f"♊{p:.0f}%")
+        pool_pcts: Dict[str, List[float]] = {}
+        pool_order: List[str] = []
+        for m in ag["models"]:
+            if m.get("pct") is None:
+                continue
+            raw_pool = str(m.get("pool") or "").strip()
+            if not raw_pool:
+                low = f"{m.get('id') or ''} {m.get('label') or ''}".lower()
+                if "claude" in low or "gpt" in low:
+                    raw_pool = "Claude / GPT"
+                elif "gemini" in low or "orchestrator" in low:
+                    raw_pool = "Gemini"
+                else:
+                    raw_pool = str(m.get("label") or "Other")
+            if raw_pool not in pool_pcts:
+                pool_pcts[raw_pool] = []
+                pool_order.append(raw_pool)
+            pool_pcts[raw_pool].append(float(m["pct"]))
+        entries_fb: List[Tuple[str, str, float]] = []
+        icon_counts_fb: Dict[str, int] = {}
+        for pname in pool_order:
+            icon, short = group_icon_and_short(pname)
+            p = min(pool_pcts[pname])
+            entries_fb.append((icon, short, p))
+            icon_counts_fb[icon] = icon_counts_fb.get(icon, 0) + 1
             min_headline = p if min_headline is None else min(min_headline, p)
-        if cla_pcts:
-            p = min(cla_pcts)
-            quota_parts.append(f"🤖{p:.0f}%")
-            min_headline = p if min_headline is None else min(min_headline, p)
+        for icon, short, p in entries_fb:
+            if icon_counts_fb.get(icon, 0) > 1:
+                tag = _short_pool_tag(short)
+                quota_parts.append(f"{icon}{tag} {p:.0f}%")
+            else:
+                quota_parts.append(f"{icon}{p:.0f}%")
     elif gemini_cli and gemini_cli.get("buckets"):
-        pcts = [b["pct"] for b in gemini_cli["buckets"] if b.get("pct") is not None]
+        pcts = [float(b["pct"]) for b in gemini_cli["buckets"] if b.get("pct") is not None]
         if pcts:
             p = min(pcts)
             quota_parts.append(f"♊{p:.0f}%")
             min_headline = p if min_headline is None else min(min_headline, p)
 
     if codex and codex.get("status") == "ok" and codex.get("windows"):
-        w_map = {w["window"]: w["pct"] for w in codex["windows"] if w.get("pct") is not None}
-        if w_map:
-            c_pct = 0.0 if w_map.get("weekly") == 0.0 else w_map.get("5h", min(w_map.values()))
+        c_pcts = [float(w["pct"]) for w in codex["windows"] if w.get("pct") is not None]
+        if c_pcts:
+            c_pct = min(c_pcts)
             quota_parts.append(f"⚡{c_pct:.0f}%")
             min_headline = c_pct if min_headline is None else min(min_headline, c_pct)
 

@@ -158,6 +158,251 @@ def discover_antigravity_candidates(cfg: Config) -> List[Tuple[int, str, bool, s
     return candidates
 
 
+def _normalize_window(raw_window: Any, bucket_id: str = "", display_name: str = "") -> str:
+    combined = f"{raw_window or ''} {bucket_id} {display_name}".lower()
+    rw = str(raw_window or "").strip().lower()
+    if rw in ("5h", "weekly", "daily", "monthly"):
+        return rw
+    if "5h" in combined or "five hour" in combined or "5-hour" in combined or "5_hour" in combined:
+        return "5h"
+    if "weekly" in combined or "week" in combined or "7d" in combined:
+        return "weekly"
+    if "daily" in combined or "24h" in combined or "1d" in combined:
+        return "daily"
+    if "monthly" in combined or "month" in combined or "30d" in combined:
+        return "monthly"
+    return rw or "unknown"
+
+
+def _parse_group_models(description: str) -> List[str]:
+    if not description:
+        return []
+    m = re.search(r"models within this group\s*:\s*(.+)$", description, flags=re.IGNORECASE)
+    if not m:
+        return []
+    tail = m.group(1).strip().rstrip(".")
+    return [part.strip() for part in tail.split(",") if part.strip()]
+
+
+def _classify_fallback_pool(model_id: str, label: str) -> str:
+    low = f"{model_id} {label}".lower()
+    if "claude" in low:
+        return "Claude"
+    if "gpt" in low:
+        return "GPT"
+    if "gemini" in low or "orchestrator" in low:
+        if "flash" in low:
+            return "Gemini Flash"
+        if "image" in low:
+            return "Gemini Image"
+        return "Gemini Pro"
+    return label.strip() if label and label.strip() else "Other"
+
+
+def _quota_signature(pct: Optional[float], reset_dt: Optional[datetime]) -> Tuple[Optional[float], Optional[str]]:
+    pct_sig = round(float(pct), 2) if pct is not None else None
+    rst_sig = reset_dt.isoformat() if isinstance(reset_dt, datetime) else None
+    return pct_sig, rst_sig
+
+
+def _collapse_client_models(
+    raw_models: List[Any],
+    grouped_models_map: Dict[str, Any],
+    now: datetime,
+) -> List[Dict[str, Any]]:
+    """Parse clientModelConfigs and collapse identical-quota thinking-level variants via groupedModels."""
+    slug_info: Dict[str, str] = {}
+    id_to_group: Dict[str, Tuple[str, str]] = {}
+    label_to_group: Dict[str, Tuple[str, str]] = {}
+
+    if isinstance(grouped_models_map, dict):
+        for g_slug, g_obj in grouped_models_map.items():
+            if not isinstance(g_slug, str) or not isinstance(g_obj, dict):
+                continue
+            disp = str(g_obj.get("displayName") or g_slug).strip()
+            slug_l = g_slug.strip().lower()
+            slug_info[slug_l] = disp
+            for lvl in g_obj.get("supportedThinkingLevels") or []:
+                if not isinstance(lvl, dict):
+                    continue
+                suf = str(lvl.get("thinkingSuffix") or "").strip().lower()
+                ldisp = str(lvl.get("thinkingDisplayName") or "").strip()
+                if suf:
+                    id_to_group[f"{slug_l}-{suf}"] = (g_slug, disp)
+                    label_to_group[f"{disp} ({suf})".lower()] = (g_slug, disp)
+                if ldisp:
+                    label_to_group[f"{disp} ({ldisp})".lower()] = (g_slug, disp)
+
+    parsed_rows: List[Dict[str, Any]] = []
+    for m in raw_models:
+        if not isinstance(m, dict):
+            continue
+        qi = m.get("quotaInfo") or m.get("quota_info")
+        if not qi:
+            continue
+        reset_raw = qi.get("resetTime") or qi.get("reset_time")
+        frac = resolve_remaining_fraction(qi, reset_raw)
+        pct = frac * 100.0 if frac is not None else None
+        # Antigravity GetUserStatus sets a rolling now+5h resetTime even when 100% full;
+        # normalize full models to None so they match RetrieveUserQuotaSummary ("满额 · 无需重置").
+        reset_dt = None if (frac is not None and frac >= 1.0) else parse_iso_utc(reset_raw)
+        alias_id = str((m.get("modelOrAlias") or m.get("model_or_alias") or {}).get("model") or "")
+        model_id = str(m.get("modelId") or m.get("model_id") or alias_id or "")
+        label = str(m.get("label") or model_id or "Unknown")
+
+        group_match: Optional[Tuple[str, str]] = None
+        mid_l = model_id.strip().lower()
+        lbl_l = label.strip().lower()
+        if mid_l in id_to_group:
+            group_match = id_to_group[mid_l]
+        elif lbl_l in label_to_group:
+            group_match = label_to_group[lbl_l]
+        elif mid_l:
+            for slug_l, disp in slug_info.items():
+                if mid_l == slug_l or mid_l.startswith(slug_l + "-"):
+                    group_match = (slug_l, disp)
+                    break
+
+        parsed_rows.append({
+            "id": model_id,
+            "label": label,
+            "pct": pct,
+            "reset_dt": reset_dt,
+            "reset_str": format_countdown(reset_dt, now),
+            "pool": "",
+            "_group": group_match,
+        })
+
+    # Group thinking-level variants only when they belong to the same groupedModels entry
+    # AND share the exact same quota signature (never hiding real per-variant quota differences).
+    by_group_sigs: Dict[str, set] = {}
+    for row in parsed_rows:
+        gm = row["_group"]
+        if gm is not None:
+            by_group_sigs.setdefault(gm[0], set()).add(_quota_signature(row["pct"], row["reset_dt"]))
+
+    models: List[Dict[str, Any]] = []
+    emitted_groups: set = set()
+    for row in parsed_rows:
+        gm = row.pop("_group")
+        if gm is not None and len(by_group_sigs.get(gm[0], set())) == 1:
+            g_slug, g_disp = gm
+            if g_slug in emitted_groups:
+                continue
+            emitted_groups.add(g_slug)
+            row["id"] = g_slug
+            row["label"] = g_disp
+        models.append(row)
+
+    return models
+
+
+def _attach_pools_and_synthesize_groups(
+    groups: List[Dict[str, Any]],
+    models: List[Dict[str, Any]],
+    now: datetime,
+) -> List[Dict[str, Any]]:
+    """Attach upstream pool names to models; synthesize fallback pools if upstream groups are absent."""
+    if groups:
+        name_to_group: Dict[str, str] = {}
+        for g in groups:
+            for m_name in g.get("models") or []:
+                name_to_group[m_name.strip().lower()] = g["name"]
+
+        for m in models:
+            lbl_l = str(m.get("label") or "").strip().lower()
+            matched = name_to_group.get(lbl_l, "")
+            if not matched:
+                for m_name_l, g_name in name_to_group.items():
+                    if lbl_l.startswith(m_name_l + " ("):
+                        matched = g_name
+                        break
+            if not matched:
+                fb = _classify_fallback_pool(str(m.get("id") or ""), str(m.get("label") or ""))
+                fb_l = fb.lower()
+                for g in groups:
+                    gn_l = str(g.get("name") or "").lower()
+                    if ("gemini" in fb_l and "gemini" in gn_l) or (
+                        ("claude" in fb_l or "gpt" in fb_l) and ("claude" in gn_l or "gpt" in gn_l)
+                    ):
+                        matched = g["name"]
+                        break
+            m["pool"] = matched
+        return groups
+
+    if not models:
+        return []
+
+    # Fallback synthesis when RetrieveUserQuotaSummary is unavailable:
+    # classify models and merge Gemini Pro/Flash or Claude/GPT only when they share quota signatures.
+    raw_pools: Dict[str, List[Dict[str, Any]]] = {}
+    pool_order: List[str] = []
+    for m in models:
+        pname = _classify_fallback_pool(str(m.get("id") or ""), str(m.get("label") or ""))
+        if pname not in raw_pools:
+            raw_pools[pname] = []
+            pool_order.append(pname)
+        raw_pools[pname].append(m)
+
+    def _pool_sigs(name: str) -> set:
+        return {_quota_signature(x.get("pct"), x.get("reset_dt")) for x in raw_pools.get(name, [])}
+
+    # Merge Gemini Pro + Gemini Flash into "Gemini" if they have identical quota signatures;
+    # simplify standalone "Gemini Pro" -> "Gemini" when no Flash/Image peer exists and no model explicitly says "Pro".
+    if "Gemini Pro" in raw_pools and "Gemini Flash" in raw_pools:
+        if _pool_sigs("Gemini Pro") == _pool_sigs("Gemini Flash"):
+            combined = raw_pools.pop("Gemini Pro") + raw_pools.pop("Gemini Flash")
+            idx = pool_order.index("Gemini Pro")
+            pool_order = [p for p in pool_order if p not in ("Gemini Pro", "Gemini Flash")]
+            pool_order.insert(idx, "Gemini")
+            raw_pools["Gemini"] = combined
+    elif "Gemini Pro" in raw_pools and "Gemini Flash" not in raw_pools and "Gemini Image" not in raw_pools:
+        has_explicit_pro = any("pro" in str(x.get("label") or "").lower() for x in raw_pools["Gemini Pro"])
+        if not has_explicit_pro:
+            raw_pools["Gemini"] = raw_pools.pop("Gemini Pro")
+            pool_order = ["Gemini" if p == "Gemini Pro" else p for p in pool_order]
+
+    # Merge Claude + GPT into "Claude / GPT" when both exist and share identical quota signatures
+    if "Claude" in raw_pools and "GPT" in raw_pools and _pool_sigs("Claude") == _pool_sigs("GPT"):
+        combined = raw_pools.pop("Claude") + raw_pools.pop("GPT")
+        idx = pool_order.index("Claude")
+        pool_order = [p for p in pool_order if p not in ("Claude", "GPT")]
+        pool_order.insert(idx, "Claude / GPT")
+        raw_pools["Claude / GPT"] = combined
+
+    synthesized: List[Dict[str, Any]] = []
+    for pname in pool_order:
+        members = raw_pools.get(pname) or []
+        if not members:
+            continue
+        for m in members:
+            m["pool"] = pname
+        pcts = [float(x["pct"]) for x in members if x.get("pct") is not None]
+        if not pcts:
+            continue
+        min_pct = min(pcts)
+        active_resets = [
+            x["reset_dt"] for x in members if isinstance(x.get("reset_dt"), datetime)
+        ]
+        reset_dt = min(active_resets) if active_resets else None
+        synthesized.append({
+            "name": pname,
+            "description": "",
+            "models": [str(x.get("label") or "Unknown") for x in members],
+            "buckets": [
+                {
+                    "bucket_id": "",
+                    "window": "5h",
+                    "display_name": "5h",
+                    "pct": min_pct,
+                    "reset_dt": reset_dt,
+                    "reset_str": format_countdown(reset_dt, now),
+                }
+            ],
+        })
+    return synthesized
+
+
 def fetch_antigravity_quota(cfg: Config, now: datetime) -> Optional[Dict[str, Any]]:
     if not cfg.enable_antigravity:
         return None
@@ -213,7 +458,7 @@ def fetch_antigravity_quota(cfg: Config, now: datetime) -> Optional[Dict[str, An
                         credits = {
                             "available": int(a_val),
                             "monthly": int(m_val),
-                            "pct": (a_val / m_val) * 100.0,
+                            "pct": max(0.0, min(100.0, (a_val / m_val) * 100.0)),
                         }
                 except (TypeError, ValueError):
                     pass
@@ -224,50 +469,42 @@ def fetch_antigravity_quota(cfg: Config, now: datetime) -> Optional[Dict[str, An
                 if not isinstance(g, dict):
                     continue
                 g_name = str(g.get("displayName") or g.get("display_name") or "Unknown")
+                g_desc = str(g.get("description") or "")
+                g_models = _parse_group_models(g_desc)
                 buckets: List[Dict[str, Any]] = []
                 for b in g.get("buckets") or []:
                     if not isinstance(b, dict):
                         continue
-                    window = str(b.get("window") or "unknown")
+                    bucket_id = str(b.get("bucketId") or b.get("bucket_id") or "")
+                    disp_name = str(b.get("displayName") or b.get("display_name") or "")
+                    window = _normalize_window(b.get("window"), bucket_id, disp_name)
                     reset_raw = b.get("resetTime") or b.get("reset_time")
                     frac = resolve_remaining_fraction(b, reset_raw)
                     pct = frac * 100.0 if frac is not None else None
                     reset_dt = parse_iso_utc(reset_raw)
                     buckets.append({
+                        "bucket_id": bucket_id,
                         "window": window,
-                        "display_name": str(b.get("displayName") or b.get("display_name") or window),
+                        "display_name": disp_name or window,
                         "pct": pct,
                         "reset_dt": reset_dt,
                         "reset_str": format_countdown(reset_dt, now),
                     })
                 if buckets:
-                    buckets.sort(key=lambda x: (0 if x["window"] == "5h" else 1 if x["window"] == "weekly" else 2))
+                    win_rank = {"5h": 0, "daily": 1, "weekly": 2, "monthly": 3}
+                    buckets.sort(key=lambda x: win_rank.get(x["window"], 9))
                     groups.append({
                         "name": g_name,
+                        "description": g_desc,
+                        "models": g_models,
                         "buckets": buckets,
                     })
 
-            models: List[Dict[str, Any]] = []
-            raw_models = (user_status.get("cascadeModelConfigData") or {}).get("clientModelConfigs") or []
-            for m in raw_models:
-                if not isinstance(m, dict):
-                    continue
-                qi = m.get("quotaInfo") or m.get("quota_info")
-                if not qi:
-                    continue
-                reset_raw = qi.get("resetTime") or qi.get("reset_time")
-                frac = resolve_remaining_fraction(qi, reset_raw)
-                pct = frac * 100.0 if frac is not None else None
-                reset_dt = parse_iso_utc(reset_raw)
-                mid = str((m.get("modelOrAlias") or m.get("model_or_alias") or {}).get("model") or "")
-                label = str(m.get("label") or mid or "Unknown")
-                models.append({
-                    "id": mid,
-                    "label": label,
-                    "pct": pct,
-                    "reset_dt": reset_dt,
-                    "reset_str": format_countdown(reset_dt, now),
-                })
+            cascade_cfg = user_status.get("cascadeModelConfigData") or {}
+            raw_models = cascade_cfg.get("clientModelConfigs") or []
+            grouped_models_map = cascade_cfg.get("groupedModels") or {}
+            models = _collapse_client_models(raw_models, grouped_models_map, now)
+            groups = _attach_pools_and_synthesize_groups(groups, models, now)
 
             return {
                 "source": src,

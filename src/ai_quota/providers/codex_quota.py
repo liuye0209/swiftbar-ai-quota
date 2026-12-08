@@ -15,6 +15,73 @@ from ..formatting import format_countdown, parse_iso_utc
 from ..security import append_error_log, build_remote_tls_context, sanitize_error_for_ui
 
 
+def _window_name_from_seconds(raw_seconds: Any, fallback: str) -> str:
+    """Derive accurate window name from upstream limit_window_seconds instead of hardcoding slot labels."""
+    if isinstance(raw_seconds, (int, float)) and raw_seconds > 0:
+        sec = int(round(float(raw_seconds)))
+        if 27 * 86400 <= sec <= 32 * 86400:
+            return "monthly"
+        if 6 * 86400 <= sec <= 8 * 86400:
+            return "weekly"
+        if sec == 86400:
+            return "daily"
+        if sec % 86400 == 0:
+            return f"{sec // 86400}d"
+        if sec % 3600 == 0:
+            return f"{sec // 3600}h"
+        if sec >= 86400:
+            return f"{max(1, int(round(sec / 86400.0)))}d"
+        if sec >= 3600:
+            return f"{max(1, int(round(sec / 3600.0)))}h"
+    return fallback
+
+
+def _parse_rate_limit_windows(rl: Any, now: datetime) -> List[Dict[str, Any]]:
+    if not isinstance(rl, dict):
+        return []
+    limit_reached = bool(rl.get("limit_reached")) or (rl.get("allowed") is False)
+    parsed: List[tuple] = []
+    for slot_idx, (key, fallback_label) in enumerate(
+        (("primary_window", "5h"), ("secondary_window", "weekly"))
+    ):
+        w = rl.get(key)
+        if not isinstance(w, dict):
+            continue
+        used = w.get("used_percent")
+        if used is None:
+            if not limit_reached:
+                continue
+            rem_pct = 0.0
+        else:
+            rem_pct = max(0.0, min(100.0, 100.0 - float(used)))
+        lim_sec = w.get("limit_window_seconds")
+        label = _window_name_from_seconds(lim_sec, fallback_label)
+        reset_at = w.get("reset_at")
+        reset_dt = None
+        if isinstance(reset_at, (int, float)) and reset_at > 0:
+            reset_dt = datetime.fromtimestamp(reset_at, tz=timezone.utc)
+        elif isinstance(reset_at, str):
+            reset_dt = parse_iso_utc(reset_at)
+        elif isinstance(w.get("reset_after_seconds"), (int, float)):
+            reset_dt = datetime.fromtimestamp(
+                now.timestamp() + float(w["reset_after_seconds"]),
+                tz=timezone.utc,
+            )
+        sort_sec = int(lim_sec) if isinstance(lim_sec, (int, float)) and lim_sec > 0 else (slot_idx + 1) * 100000
+        parsed.append((
+            sort_sec,
+            slot_idx,
+            {
+                "window": label,
+                "pct": rem_pct,
+                "reset_dt": reset_dt,
+                "reset_str": format_countdown(reset_dt, now),
+            },
+        ))
+    parsed.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in parsed]
+
+
 def fetch_codex_quota(cfg: Config, now: datetime) -> Optional[Dict[str, Any]]:
     if not cfg.enable_codex:
         return None
@@ -46,38 +113,35 @@ def fetch_codex_quota(cfg: Config, now: datetime) -> Optional[Dict[str, Any]]:
         with urllib.request.urlopen(req, timeout=cfg.timeout_sec, context=ctx) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
-        rl = data.get("rate_limit") or {}
-        windows: List[Dict[str, Any]] = []
-        for key, label in (("primary_window", "5h"), ("secondary_window", "weekly")):
-            w = rl.get(key)
-            if not isinstance(w, dict):
-                continue
-            used = w.get("used_percent")
-            if used is None:
-                continue
-            rem_pct = max(0.0, min(100.0, 100.0 - float(used)))
-            reset_at = w.get("reset_at")
-            reset_dt = None
-            if isinstance(reset_at, (int, float)) and reset_at > 0:
-                reset_dt = datetime.fromtimestamp(reset_at, tz=timezone.utc)
-            elif isinstance(reset_at, str):
-                reset_dt = parse_iso_utc(reset_at)
-            elif isinstance(w.get("reset_after_seconds"), (int, float)):
-                reset_dt = datetime.fromtimestamp(
-                    now.timestamp() + float(w["reset_after_seconds"]),
-                    tz=timezone.utc,
-                )
-            windows.append({
-                "window": label,
-                "pct": rem_pct,
-                "reset_dt": reset_dt,
-                "reset_str": format_countdown(reset_dt, now),
-            })
+        windows = _parse_rate_limit_windows(data.get("rate_limit"), now)
+
+        additional_pools: List[Dict[str, Any]] = []
+        raw_additional = data.get("additional_rate_limits")
+        if isinstance(raw_additional, list):
+            for entry in raw_additional:
+                if not isinstance(entry, dict):
+                    continue
+                pool_name = str(
+                    entry.get("limit_name")
+                    or entry.get("metered_feature")
+                    or entry.get("name")
+                    or "Extra"
+                ).strip()
+                pool_wins = _parse_rate_limit_windows(entry.get("rate_limit"), now)
+                if pool_wins:
+                    additional_pools.append({
+                        "name": pool_name,
+                        "windows": pool_wins,
+                    })
+
+        code_review_windows = _parse_rate_limit_windows(data.get("code_review_rate_limit"), now)
 
         return {
             "status": "ok",
             "plan": str(data.get("plan_type") or "Codex"),
             "windows": windows,
+            "additional_pools": additional_pools,
+            "code_review_windows": code_review_windows,
         }
     except urllib.error.HTTPError as exc:
         if cfg.debug_mode:

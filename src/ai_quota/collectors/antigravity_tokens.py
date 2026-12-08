@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
-import urllib.parse
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -13,6 +11,7 @@ from ..config import Config
 from ..formatting import TOKEN_FIELDS
 from ..protobuf_wire import decode_pb_fields, pb_bytes, pb_nested, pb_num, pb_text, pb_timestamp_ms
 from ..security import atomic_write_json, hash_cache_key
+from .sqlite_utils import open_sqlite_readonly
 
 
 CACHE_VERSION = 2
@@ -79,9 +78,8 @@ def read_antigravity_db_candidates(db_path: str, fallback_ts_ms: int) -> List[Li
     Returns compact records:
     [ts_ms, ts_quality, uncached_in, cached_in, cache_create, output, reasoning, keys]
     """
-    encoded_path = urllib.parse.quote(db_path, safe="/")
-    conn = sqlite3.connect(f"file:{encoded_path}?mode=ro", uri=True, timeout=1.5)
-    try:
+    session_hash = hash_cache_key(os.path.basename(db_path))[7:23]
+    with open_sqlite_readonly(db_path, timeout=1.5) as conn:
         cur = conn.cursor()
         tables = {
             row[0]
@@ -90,15 +88,15 @@ def read_antigravity_db_candidates(db_path: str, fallback_ts_ms: int) -> List[Li
         if "gen_metadata" not in tables and "steps" not in tables:
             return []
 
-        generations: List[Tuple[Optional[int], List[Dict[int, List[Any]]]]] = []
+        generations: List[Tuple[int, Optional[int], List[Dict[int, List[Any]]]]] = []
         if "gen_metadata" in tables:
-            for (blob,) in cur.execute("SELECT data FROM gen_metadata ORDER BY rowid"):
+            for row_idx, (blob,) in enumerate(cur.execute("SELECT data FROM gen_metadata ORDER BY rowid")):
                 if not isinstance(blob, (bytes, bytearray, memoryview)):
                     continue
                 try:
                     entry = extract_antigravity_entry(bytes(blob), is_step=False)
                     if entry:
-                        generations.append(entry)
+                        generations.append((row_idx, entry[0], entry[1]))
                 except Exception:
                     continue
 
@@ -115,22 +113,24 @@ def read_antigravity_db_candidates(db_path: str, fallback_ts_ms: int) -> List[Li
                 except Exception:
                     continue
 
-        steps: List[Tuple[Optional[int], List[Dict[int, List[Any]]]]] = []
+        steps: List[Tuple[int, Optional[int], List[Dict[int, List[Any]]]]] = []
         if "steps" in tables:
-            for (blob,) in cur.execute("SELECT metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx"):
+            for row_idx, (blob,) in enumerate(
+                cur.execute("SELECT metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx")
+            ):
                 if not isinstance(blob, (bytes, bytearray, memoryview)):
                     continue
                 try:
                     entry = extract_antigravity_entry(bytes(blob), is_step=True)
                     if entry:
-                        steps.append(entry)
+                        steps.append((row_idx, entry[0], entry[1]))
                 except Exception:
                     continue
 
         candidates: List[List[Any]] = []
-        for entries in (steps, generations):
-            for entry_ts_ms, usages in entries:
-                for usage in usages:
+        for src_tag, entries in (("s", steps), ("g", generations)):
+            for row_idx, entry_ts_ms, usages in entries:
+                for u_idx, usage in enumerate(usages):
                     output_tok = max(pb_num(usage, 3), pb_num(usage, 9) + pb_num(usage, 10))
                     uncached_in = pb_num(usage, 2)
                     cached_in = pb_num(usage, 5)
@@ -144,6 +144,9 @@ def read_antigravity_db_candidates(db_path: str, fallback_ts_ms: int) -> List[Li
                         ident = pb_text(usage, k)
                         if ident:
                             keys.append(f"{k}:{ident}")
+                    if not keys:
+                        # Hashed positional fallback prevents primary/backup double-count without leaking UUIDs
+                        keys.append(f"pos:{session_hash}:{src_tag}:{row_idx}:{u_idx}")
 
                     if entry_ts_ms is not None:
                         ts_ms = entry_ts_ms
@@ -166,8 +169,6 @@ def read_antigravity_db_candidates(db_path: str, fallback_ts_ms: int) -> List[Li
                         keys,
                     ])
         return candidates
-    finally:
-        conn.close()
 
 
 def load_scan_cache(cache_path: str) -> Dict[str, Any]:
@@ -238,7 +239,10 @@ def collect_antigravity_daily_tokens(cfg: Config) -> Dict[str, Dict[str, int]]:
                     db_cache[cache_key] = {"fp": fp, "c": cands}
                     cache_dirty = True
                 except Exception:
-                    continue
+                    if isinstance(cached, dict) and isinstance(cached.get("c"), list):
+                        cands = cached["c"]
+                    else:
+                        continue
 
             if cands:
                 all_candidates.extend(cands)
@@ -295,6 +299,8 @@ def collect_antigravity_daily_tokens(cfg: Config) -> Dict[str, Dict[str, int]]:
         for j in range(2, 7):
             if gb[j] > ga[j]:
                 ga[j] = gb[j]
+        if ga[6] > ga[5]:
+            ga[6] = ga[5]
         size[a] += size[b]
         parent[b] = a
         return a

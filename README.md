@@ -164,8 +164,8 @@ Configuration is loaded in `src/ai_quota/config.py` with the following **strict 
 | `AI_QUOTA_CA_BUNDLE` | — | *(empty)* | Optional custom PEM CA bundle path for TLS verification |
 | `AI_QUOTA_PYTHON` | — | *(auto-detected Python 3.9+)* | Explicit Python interpreter path used by `plugin/ai_quota.2m.sh` |
 | `AI_QUOTA_GEMINI_CREDS_PATH` | — | `~/.gemini/oauth_creds.json` | Override Gemini CLI OAuth credentials file path |
-| `AI_QUOTA_GEMINI_CHATS_GLOB` | — | `~/.gemini/tmp/*/chats/*.json` | Override glob pattern for Gemini CLI local chat session files |
-| `AI_QUOTA_CODEX_DIR` | — | `~/.codex` | Override Codex CLI state directory (`state_*.sqlite`) |
+| `AI_QUOTA_GEMINI_CHATS_GLOB` | — | `~/.gemini/tmp/*/chats/*.json` | Override glob pattern for Gemini CLI local chat session files (also scans sibling `*.jsonl` automatically) |
+| `AI_QUOTA_CODEX_DIR` | — | `~/.codex` | Override Codex CLI state directory (`sessions/*.jsonl` & `state_*.sqlite`) |
 | `AI_QUOTA_CODEX_AUTH_PATH` | — | `<AI_QUOTA_CODEX_DIR>/auth.json` | Override Codex CLI auth file path |
 | `AI_QUOTA_IDE_SETTINGS_PATH` | — | `~/Library/Application Support/Antigravity IDE/User/settings.json` | Override Antigravity IDE settings file path for the menu quick-open item |
 | `AI_QUOTA_GEMINI_QUOTA_URL` | — | `https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota` | Override Gemini CLI quota API endpoint URL |
@@ -335,8 +335,8 @@ open -g "swiftbar://refreshplugin?name=ai_quota"
 | `AI_QUOTA_CA_BUNDLE` | — | *（空）* | 可选自定义 PEM CA 证书包路径 |
 | `AI_QUOTA_PYTHON` | — | *（自动探测 Python 3.9+）* | 为 `plugin/ai_quota.2m.sh` 显式指定 Python 解释器路径 |
 | `AI_QUOTA_GEMINI_CREDS_PATH` | — | `~/.gemini/oauth_creds.json` | 覆写 Gemini CLI OAuth 凭据文件路径 |
-| `AI_QUOTA_GEMINI_CHATS_GLOB` | — | `~/.gemini/tmp/*/chats/*.json` | 覆写 Gemini CLI 本地聊天记录扫描 Glob 路径 |
-| `AI_QUOTA_CODEX_DIR` | — | `~/.codex` | 覆写 Codex CLI 本地状态目录（`state_*.sqlite`） |
+| `AI_QUOTA_GEMINI_CHATS_GLOB` | — | `~/.gemini/tmp/*/chats/*.json` | 覆写 Gemini CLI 本地聊天记录扫描 Glob 路径（自动兼容扫描同级 `*.jsonl`） |
+| `AI_QUOTA_CODEX_DIR` | — | `~/.codex` | 覆写 Codex CLI 本地状态目录（`sessions/*.jsonl` 与 `state_*.sqlite`） |
 | `AI_QUOTA_CODEX_AUTH_PATH` | — | `<AI_QUOTA_CODEX_DIR>/auth.json` | 覆写 Codex CLI 认证文件路径 |
 | `AI_QUOTA_IDE_SETTINGS_PATH` | — | `~/Library/Application Support/Antigravity IDE/User/settings.json` | 覆写菜单快捷打开的 Antigravity IDE 设置文件路径 |
 | `AI_QUOTA_GEMINI_QUOTA_URL` | — | `https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota` | 覆写 Gemini CLI 配额接口 URL |
