@@ -53,7 +53,10 @@ When juggling multiple AI coding tools across local CLI sessions, quota resets a
 - **Unified Multi-Tool Visibility**: Tracks real-time rolling/weekly quotas and token totals for **Google Antigravity**, **Gemini CLI**, and **Codex CLI** in a single macOS menu bar item.
 - **Persistent Monotonic Token Analytics**: Aggregates Antigravity SQLite databases (using Union-Find deduplication), Codex CLI SQLite state, and Gemini CLI chat sessions into Today / Month / Year totals that survive app restarts and log rotation.
 - **Dual-Mode Native macOS Palette**: Uses SwiftBar `#LightHex,#DarkHex` colors and Menlo / PingFangSC typography for crisp Light and Dark Mode readability.
-- **Graceful Degradation**: Caches sanitized quota snapshots (zero credentials) to fall back during transient network outages, and wraps unexpected failures in a valid SwiftBar fallback menu so the menu bar never breaks.
+- **Per-Source Stale Fallback & Fault Isolation (v1.2.0)**: Persists sanitized quota state in `state_v3.json` (auto-migrated from v1/v2 `quota_snapshot.json`). On transient or parse failures, serves unexpired cached pools with a `~Xm前` badge and collapsed redacted error while discarding windows past `reset_at` or `stale_ttl_sec`; a failing source never breaks healthy sources.
+- **Gemini OAuth Auto-Renewal & One-Click Re-Login (v1.2.0)**: Uses a lock-free fast path plus `fcntl.flock` double-checked locking to prevent concurrent `refresh_token` rotation races, retries once on HTTP 401, writes back `oauth_creds.json` losslessly at `0600`, opens a 6-hour circuit breaker on `invalid_grant` (auto-resetting as soon as local credentials update), and surfaces a one-click re-login item at the top of the menu when re-authorization is needed.
+- **Burn-Rate Pace & Limit ETA Prediction (v1.2.0)**: Tracks 60-point per-pool ring samples (fresh `ok` readings only), slices continuous windows across resets, filters short-interval / sub-1% quantization jitter, computes cold-start uniform burn baselines, and flags `at_risk` pools with countdown ETAs before reset.
+- **Tiered macOS Notifications & One-Click Mute (v1.2.0)**: Per-pool hysteresis state machine (`normal` → `warning` → `critical` → `exhausted` + post-exhaustion recovery alerts) with cooldown, same-day & cross-midnight quiet hours, `terminal-notifier` (or injection-safe `osascript` `on run argv`) delivery, and one-click `--mute` / `--unmute` menu actions.
 
 ## Architecture & Engineering Decisions
 
@@ -61,16 +64,19 @@ When juggling multiple AI coding tools across local CLI sessions, quota resets a
 
 ```text
 swiftbar-ai-quota/
-├── plugin/ai_quota.2m.sh        # [0755] SwiftBar wrapper: metadata, GUI $PATH/UTF-8 guard, Python 3.9+ probe
+├── plugin/ai_quota.2m.sh        # [0755] SwiftBar wrapper: metadata, GUI $PATH/UTF-8 guard, Python 3.9+ probe, $@ forwarding
 ├── src/ai_quota/                # [0644] Pure-stdlib Python package (never directly scanned by SwiftBar)
-│   ├── __main__.py              # 4-way ThreadPoolExecutor concurrency, hard time budget, fatal fallback
-│   ├── config.py                # Precedence-ordered config loader (AI_QUOTA_* > VAR_* > .env > defaults)
+│   ├── __main__.py              # 4-way ThreadPoolExecutor concurrency, hard time budget, --mute/--unmute CLI, fatal fallback
+│   ├── config.py                # Precedence-ordered config loader (AI_QUOTA_* > VAR_* > config.json / .env > defaults)
 │   ├── security.py              # 0700/0600 atomic JSON writes, SHA-256 cache keys, redaction, loopback TLS
 │   ├── protobuf_wire.py         # Built-in pure-Python Protobuf wire-format decoder
-│   ├── storage.py               # Legacy stats migration, monotonic daily merge, sanitized quota snapshots
+│   ├── storage.py               # Legacy stats migration, flock-serialized state_v3.json, per-pool stale fallback, ring samples
+│   ├── notifier.py              # Per-pool hysteresis notification state machine, quiet hours, terminal-notifier / osascript argv
+│   ├── auth/                    # Double-checked flock Gemini OAuth renewal, 6h circuit breaker, lossless 0600 write-back
+│   ├── analytics/               # Pure-function burn-rate pace & ETA-to-limit prediction
 │   ├── collectors/              # Local SQLite & JSON token collectors (Antigravity, Codex CLI, Gemini CLI)
-│   ├── providers/               # Concurrent quota fetchers with feature toggles & error sanitization
-│   └── renderer.py              # SwiftBar v2 protocol renderer (shell=, collapsed ~ tooltips)
+│   ├── providers/               # Unified FetchResult quota fetchers with feature toggles & error sanitization
+│   └── renderer.py              # SwiftBar v2 protocol renderer (stale badges, pace ETA, re-login & mute actions)
 ├── scripts/
 │   ├── install.sh               # [0755] Permission hardening, legacy backup, symlink deployment
 │   └── uninstall.sh             # [0755] Safe symlink removal (preserves stats by default)
@@ -82,7 +88,7 @@ swiftbar-ai-quota/
 - **Zero Third-Party Dependencies**: Runs exclusively on the Python 3.9+ standard library (`sqlite3`, `urllib`, `ssl`, `concurrent.futures`, `json`), including a custom pure-Python Protobuf wire decoder (`protobuf_wire.py`) to eliminate virtualenvs and `pip` packaging drift.
 - **4-Way Concurrency & Hard Time Budget**: Runs token collection and all three quota providers concurrently via `ThreadPoolExecutor` under a hard wall-clock budget (`AI_QUOTA_TOTAL_BUDGET_SEC`, default `8.0s`) so one slow upstream never freezes SwiftBar on `Loading`.
 - **SwiftBar GUI `$PATH` & Locale Hardening**: `plugin/ai_quota.2m.sh` declares `<swiftbar.environment>`, prepends `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, enforces UTF-8 (`PYTHONDONTWRITEBYTECODE=1`), and checks `xcode-select -p` before probing `/usr/bin/python3` so macOS never pops up the Command Line Tools installer.
-- **Owner-Only Persistence (`0700` / `0600`)**: Runtime state lives under `~/.config/swiftbar-ai-quota` (`0700`), with `token_stats.json`, `scan_cache.json`, `quota_snapshot.json`, and `plugin.log` written atomically at `0600`.
+- **Owner-Only Persistence (`0700` / `0600`)**: Runtime state lives under `~/.config/swiftbar-ai-quota` (`0700`), with `token_stats.json`, `scan_cache.json`, `state_v3.json`, `quota_snapshot.json`, lock files, and `plugin.log` written atomically at `0600`.
 - **Zero-Path-Leak Cache Keys**: `scan_cache.json` hashes canonical database paths with `sha256:` so local usernames and conversation UUIDs are never persisted in plaintext.
 - **Credential Redaction & Strict Loopback TLS**: Strips `Bearer` tokens, URL credentials, and home-directory prefixes from errors/logs; self-signed TLS relaxation is strictly restricted to loopback (`127.0.0.1` / `localhost` / `::1`) and rejected for all remote hosts.
 
@@ -133,7 +139,7 @@ open -g "swiftbar://refreshplugin?name=ai_quota"
 
 ## Configuration Reference
 
-`src/ai_quota/config.py` loads settings in strict precedence order: `AI_QUOTA_*` env vars > SwiftBar `<xbar.var>` (`VAR_*`) > `~/.config/swiftbar-ai-quota/.env` > `<repo>/.env` (see [`.env.example`](./.env.example)) > built-in defaults.
+`src/ai_quota/config.py` loads settings in strict precedence order: `AI_QUOTA_*` env vars > SwiftBar `<xbar.var>` (`VAR_*`) > `~/.config/swiftbar-ai-quota/config.json` & `~/.config/swiftbar-ai-quota/.env` > `<repo>/.env` (see [`.env.example`](./.env.example)) > built-in defaults.
 
 | Environment Variable | SwiftBar `<xbar.var>` | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -142,18 +148,60 @@ open -g "swiftbar://refreshplugin?name=ai_quota"
 | `AI_QUOTA_ENABLE_CODEX` | `VAR_ENABLE_CODEX` | `true` | Enable Codex CLI usage quota & local SQLite token scan |
 | `AI_QUOTA_TIMEOUT_SEC` | `VAR_TIMEOUT_SEC` | `4.0` *(1.0–15.0)* | Per-request HTTP timeout in seconds |
 | `AI_QUOTA_TOTAL_BUDGET_SEC` | `VAR_TOTAL_BUDGET_SEC` | `max(8.0, timeout + 3.0)` *(2.0–25.0)* | Hard wall-clock timeout budget for concurrent execution |
-| `AI_QUOTA_DATA_DIR` | `VAR_DATA_DIR` | `~/.config/swiftbar-ai-quota` | Custom data directory for stats, cache, snapshot, and logs |
+| `AI_QUOTA_STALE_TTL_SEC` | `VAR_STALE_TTL_SEC` | `21600` *(6h, 60–604800)* | Max age (seconds) for serving stale cached quota pools before marking error |
+| `AI_QUOTA_NOTIFICATIONS_ENABLED` | `VAR_NOTIFICATIONS_ENABLED` | `true` | Master toggle for macOS tiered quota notifications |
+| `AI_QUOTA_DATA_DIR` | `VAR_DATA_DIR` | `~/.config/swiftbar-ai-quota` | Custom data directory (`token_stats.json`, `scan_cache.json`, `state_v3.json`, `config.json`, `plugin.log`) |
+| `AI_QUOTA_CONFIG_PATH` | — | `<AI_QUOTA_DATA_DIR>/config.json` | Override JSON configuration file path |
 | `AI_QUOTA_ALLOW_LOCAL_SELF_SIGNED_TLS` | `VAR_ALLOW_LOCAL_SELF_SIGNED_TLS` | `true` | Allow self-signed TLS **only** on loopback (`127.0.0.1` / `localhost` / `::1`) |
 | `AI_QUOTA_DEBUG_MODE` | `VAR_DEBUG_MODE` | `false` | Show daemon source label in footer & enable redacted error logging |
 | `AI_QUOTA_CA_BUNDLE` | — | *(empty)* | Optional custom PEM CA bundle path |
 | `AI_QUOTA_PYTHON` | — | *(auto-detected 3.9+)* | Explicit Python interpreter path for `plugin/ai_quota.2m.sh` |
 | `AI_QUOTA_GEMINI_CREDS_PATH` | — | `~/.gemini/oauth_creds.json` | Override Gemini CLI OAuth credentials path |
+| `AI_QUOTA_GEMINI_TOKEN_URL` | — | `https://oauth2.googleapis.com/token` | Override OAuth token endpoint for Gemini CLI auto-renewal |
+| `AI_QUOTA_GEMINI_OAUTH_CLIENT_ID` | — | *(optional)* | Optional OAuth client ID when `oauth_creds.json` omits `client_id` |
+| `AI_QUOTA_GEMINI_OAUTH_CLIENT_SECRET` | — | *(optional)* | Optional OAuth client secret when `oauth_creds.json` omits `client_secret` |
 | `AI_QUOTA_GEMINI_CHATS_GLOB` | — | `~/.gemini/tmp/*/chats/*.json` | Override Gemini CLI chat glob (auto-scans sibling `*.jsonl`) |
 | `AI_QUOTA_CODEX_DIR` | — | `~/.codex` | Override Codex CLI state directory (`sessions/*.jsonl` & `state_*.sqlite`) |
 | `AI_QUOTA_CODEX_AUTH_PATH` | — | `<AI_QUOTA_CODEX_DIR>/auth.json` | Override Codex CLI auth file path |
 | `AI_QUOTA_IDE_SETTINGS_PATH` | — | `~/Library/Application Support/Antigravity IDE/User/settings.json` | Override IDE settings path for menu quick-open |
 | `AI_QUOTA_GEMINI_QUOTA_URL` | — | `https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota` | Override Gemini CLI quota API endpoint |
 | `AI_QUOTA_CODEX_USAGE_URL` | — | `https://chatgpt.com/backend-api/wham/usage` | Override Codex CLI usage API endpoint |
+
+> Note: `AI_QUOTA_REPO_ROOT` and `AI_QUOTA_PLUGIN_ENTRY` are exported automatically by `plugin/ai_quota.2m.sh` at runtime and generally do not need manual configuration.
+
+### `config.json` Example (`~/.config/swiftbar-ai-quota/config.json`)
+
+For structured tuning of stale TTL, pace analytics, macOS notifications, and optional Gemini OAuth client parameters, create `~/.config/swiftbar-ai-quota/config.json` (pure standard-library JSON; omitted fields fall back to defaults):
+
+```json
+{
+  "stale_ttl_sec": 21600,
+  "pace": {
+    "lookback_sec": 1800,
+    "min_window_sec": 300,
+    "min_delta_pct": 1.0,
+    "reset_tolerance_sec": 60
+  },
+  "notifications": {
+    "enabled": true,
+    "warn_pct": 80,
+    "critical_pct": 95,
+    "hysteresis_pct": 5,
+    "critical_eta_sec": 900,
+    "cooldown_sec": 1800,
+    "quiet_hours": ["23:00", "08:00"]
+  },
+  "gemini_oauth": {
+    "token_url": "https://oauth2.googleapis.com/token",
+    "client_id": "",
+    "client_secret": ""
+  }
+}
+```
+
+- Set `"quiet_hours": null` (or `[]`) to disable quiet hours; both cross-midnight (`["23:00", "08:00"]`) and same-day (`["12:00", "14:00"]`) ranges are supported.
+- You can also mute notifications temporarily from the menu bar (`🔕 静音通知 1 小时`) or CLI (`./plugin/ai_quota.2m.sh --mute 3600` / `--unmute`).
+- Leave `gemini_oauth.client_id` / `client_secret` blank if `~/.gemini/oauth_creds.json` already contains them (or pass via `AI_QUOTA_GEMINI_OAUTH_CLIENT_ID` / `AI_QUOTA_GEMINI_OAUTH_CLIENT_SECRET`); keep `config.json` at `0600` if storing client secrets.
 
 ## Local Verification & Testing
 

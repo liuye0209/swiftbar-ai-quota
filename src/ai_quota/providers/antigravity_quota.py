@@ -14,6 +14,16 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..config import Config, SAFE_GUI_PATH
 from ..formatting import format_countdown, parse_iso_utc, resolve_remaining_fraction
 from ..security import build_local_tls_context
+from .base import (
+    ERROR_NONE,
+    ERROR_PARSE,
+    ERROR_TRANSIENT,
+    ERROR_UNAVAILABLE,
+    FetchResult,
+    classify_exception,
+    make_error_result,
+    window_seconds_from_label,
+)
 
 
 def pid_alive(pid: int) -> bool:
@@ -393,6 +403,7 @@ def _attach_pools_and_synthesize_groups(
                 {
                     "bucket_id": "",
                     "window": "5h",
+                    "window_sec": 18000,
                     "display_name": "5h",
                     "pct": min_pct,
                     "reset_dt": reset_dt,
@@ -403,9 +414,13 @@ def _attach_pools_and_synthesize_groups(
     return synthesized
 
 
-def fetch_antigravity_quota(cfg: Config, now: datetime) -> Optional[Dict[str, Any]]:
+def fetch_antigravity_result(cfg: Config, now: datetime) -> FetchResult:
     if not cfg.enable_antigravity:
-        return None
+        return FetchResult("antigravity", None, ERROR_UNAVAILABLE, "")
+    candidates = discover_antigravity_candidates(cfg)
+    if not candidates:
+        return FetchResult("antigravity", None, ERROR_UNAVAILABLE, "未检测到运行中的本地服务")
+
     payload = {
         "metadata": {
             "ideName": "antigravity",
@@ -413,7 +428,9 @@ def fetch_antigravity_quota(cfg: Config, now: datetime) -> Optional[Dict[str, An
             "locale": "en",
         }
     }
-    for port, token, use_tls, src in discover_antigravity_candidates(cfg):
+    last_kind = ERROR_TRANSIENT
+    last_summary = "本地服务连接失败"
+    for port, token, use_tls, src in candidates:
         try:
             status_resp = http_post_json(
                 port=port,
@@ -427,6 +444,8 @@ def fetch_antigravity_quota(cfg: Config, now: datetime) -> Optional[Dict[str, An
             )
             user_status = status_resp.get("userStatus")
             if not isinstance(user_status, dict):
+                last_kind = ERROR_PARSE
+                last_summary = "返回数据结构异常"
                 continue
 
             summary_resp: Optional[Dict[str, Any]] = None
@@ -485,6 +504,7 @@ def fetch_antigravity_quota(cfg: Config, now: datetime) -> Optional[Dict[str, An
                     buckets.append({
                         "bucket_id": bucket_id,
                         "window": window,
+                        "window_sec": window_seconds_from_label(window),
                         "display_name": disp_name or window,
                         "pct": pct,
                         "reset_dt": reset_dt,
@@ -506,13 +526,24 @@ def fetch_antigravity_quota(cfg: Config, now: datetime) -> Optional[Dict[str, An
             models = _collapse_client_models(raw_models, grouped_models_map, now)
             groups = _attach_pools_and_synthesize_groups(groups, models, now)
 
-            return {
-                "source": src,
-                "plan_name": plan_name,
-                "credits": credits,
-                "groups": groups,
-                "models": models,
-            }
-        except Exception:
+            return FetchResult(
+                provider="antigravity",
+                snapshot={
+                    "source": src,
+                    "plan_name": plan_name,
+                    "credits": credits,
+                    "groups": groups,
+                    "models": models,
+                },
+                error_kind=ERROR_NONE,
+                error_summary="",
+            )
+        except Exception as exc:
+            last_kind, last_summary = classify_exception(exc, home=cfg.home)
             continue
-    return None
+    return make_error_result("antigravity", last_kind, last_summary, home=cfg.home)
+
+
+def fetch_antigravity_quota(cfg: Config, now: datetime) -> Optional[Dict[str, Any]]:
+    res = fetch_antigravity_result(cfg, now)
+    return res.snapshot if res.ok else None

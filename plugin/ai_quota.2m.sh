@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # <xbar.title>AI Quota & Token Monitor (Antigravity / Gemini / Codex)</xbar.title>
-# <xbar.version>v1.1.0</xbar.version>
+# <xbar.version>v1.2.0</xbar.version>
 # <xbar.author>liuye0209</xbar.author>
 # <xbar.author.github>liuye0209</xbar.author.github>
 # <xbar.desc>Real-time quota monitor & persistent Today/Month/Year Token analytics for Antigravity, Gemini CLI, and Codex CLI</xbar.desc>
@@ -119,4 +119,4 @@ export AI_QUOTA_REPO_ROOT="$REPO_ROOT"
 export AI_QUOTA_PLUGIN_ENTRY="$0"
 export PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
 
-exec "$PYTHON_BIN" -B -m ai_quota
+exec "$PYTHON_BIN" -B -m ai_quota "$@"

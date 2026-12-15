@@ -6,18 +6,60 @@ import concurrent.futures
 import os
 import sys
 import traceback
-from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from .analytics.pace import attach_pace_reports
 from .config import Config, load_config
+from .notifier import evaluate_and_dispatch_notifications
 from .providers import (
+    ERROR_NONE,
+    ERROR_TRANSIENT,
+    ERROR_UNAVAILABLE,
+    FetchResult,
     fetch_antigravity_quota,
+    fetch_antigravity_result,
     fetch_codex_quota,
+    fetch_codex_result,
     fetch_gemini_oauth_quota,
+    fetch_gemini_oauth_result,
 )
+from .providers.base import classify_exception, make_error_result
 from .renderer import render_dashboard, render_fatal_fallback
 from .security import append_error_log, sanitize_error_for_ui
-from .storage import empty_bucket, merge_and_save_quota_snapshot, sync_and_aggregate_token_stats
+from .storage import (
+    empty_bucket,
+    load_state_v3,
+    reconcile_provider_results,
+    save_state_v3,
+    sync_and_aggregate_token_stats,
+    update_muted_until,
+)
+
+_ORIG_FETCH_ANTIGRAVITY = fetch_antigravity_quota
+_ORIG_FETCH_GEMINI = fetch_gemini_oauth_quota
+_ORIG_FETCH_CODEX = fetch_codex_quota
+
+
+def _invoke_provider(
+    name: str,
+    cfg: Config,
+    now_utc: datetime,
+    legacy_fn: Callable[[Config, datetime], Optional[Dict[str, Any]]],
+    orig_legacy_fn: Callable[[Config, datetime], Optional[Dict[str, Any]]],
+    result_fn: Callable[[Config, datetime], FetchResult],
+) -> FetchResult:
+    """Call structured FetchResult fetcher, while honoring mocks patched onto legacy symbols."""
+    if legacy_fn is not orig_legacy_fn:
+        raw = legacy_fn(cfg, now_utc)
+        if raw is None:
+            return FetchResult(name, None, ERROR_UNAVAILABLE, "")
+        if isinstance(raw, FetchResult):
+            return raw
+        if isinstance(raw, dict) and raw.get("status") == "error":
+            return make_error_result(name, ERROR_TRANSIENT, str(raw.get("error") or "采集失败"), home=cfg.home)
+        return FetchResult(name, raw, ERROR_NONE, "")
+    return result_fn(cfg, now_utc)
 
 
 def _configure_stdio() -> None:
@@ -58,17 +100,46 @@ def run_plugin(cfg: Optional[Config] = None, emit: Callable[[str], None] = print
 
         warnings: List[str] = []
         token_stats = _empty_token_stats(now_local)
-        ag: Optional[Dict[str, Any]] = None
-        gemini_cli: Optional[Dict[str, Any]] = None
-        codex: Optional[Dict[str, Any]] = None
+        state = load_state_v3(active_cfg)
+        provider_results: Dict[str, FetchResult] = {
+            "antigravity": FetchResult("antigravity", None, ERROR_UNAVAILABLE, ""),
+            "gemini_cli": FetchResult("gemini_cli", None, ERROR_UNAVAILABLE, ""),
+            "codex": FetchResult("codex", None, ERROR_UNAVAILABLE, ""),
+        }
 
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="aiq")
         try:
             fut_map = {
                 "tokens": executor.submit(sync_and_aggregate_token_stats, active_cfg, now_local),
-                "antigravity": executor.submit(fetch_antigravity_quota, active_cfg, now_utc),
-                "gemini_cli": executor.submit(fetch_gemini_oauth_quota, active_cfg, now_utc),
-                "codex": executor.submit(fetch_codex_quota, active_cfg, now_utc),
+                "antigravity": executor.submit(
+                    _invoke_provider,
+                    "antigravity",
+                    active_cfg,
+                    now_utc,
+                    fetch_antigravity_quota,
+                    _ORIG_FETCH_ANTIGRAVITY,
+                    fetch_antigravity_result,
+                ),
+                "gemini_cli": executor.submit(
+                    _invoke_provider,
+                    "gemini_cli",
+                    active_cfg,
+                    now_utc,
+                    fetch_gemini_oauth_quota,
+                    _ORIG_FETCH_GEMINI,
+                    lambda c, n: fetch_gemini_oauth_result(
+                        c, n, state_entry=state["providers"]["gemini_cli"]
+                    ),
+                ),
+                "codex": executor.submit(
+                    _invoke_provider,
+                    "codex",
+                    active_cfg,
+                    now_utc,
+                    fetch_codex_quota,
+                    _ORIG_FETCH_CODEX,
+                    fetch_codex_result,
+                ),
             }
             done, not_done = concurrent.futures.wait(
                 list(fut_map.values()),
@@ -78,26 +149,26 @@ def run_plugin(cfg: Optional[Config] = None, emit: Callable[[str], None] = print
             for name, fut in fut_map.items():
                 if fut not in done:
                     warnings.append(f"{name} 拉取超时 (>{active_cfg.total_budget_sec:.0f}s)")
+                    if name in provider_results:
+                        provider_results[name] = make_error_result(
+                            name, ERROR_TRANSIENT, "请求超时", home=active_cfg.home
+                        )
                     continue
                 try:
                     res = fut.result()
                 except Exception as exc:
-                    err_txt = sanitize_error_for_ui(exc, active_cfg.home)
+                    kind, err_txt = classify_exception(exc, home=active_cfg.home)
                     append_error_log(active_cfg.log_path, f"{name} worker failed: {err_txt}", home=active_cfg.home)
-                    if name == "codex":
-                        codex = {"status": "error", "error": err_txt}
-                    elif name == "tokens":
+                    if name == "tokens":
                         warnings.append(f"Token 统计读取异常: {err_txt}")
+                    elif name in provider_results:
+                        provider_results[name] = make_error_result(name, kind, err_txt, home=active_cfg.home)
                     continue
 
                 if name == "tokens" and isinstance(res, dict):
                     token_stats = res
-                elif name == "antigravity":
-                    ag = res
-                elif name == "gemini_cli":
-                    gemini_cli = res
-                elif name == "codex":
-                    codex = res
+                elif name in provider_results and isinstance(res, FetchResult):
+                    provider_results[name] = res
 
             if not_done:
                 append_error_log(
@@ -108,9 +179,32 @@ def run_plugin(cfg: Optional[Config] = None, emit: Callable[[str], None] = print
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
-        ag, gemini_cli, codex = merge_and_save_quota_snapshot(
-            active_cfg, ag, gemini_cli, codex, now_utc
+        views, state = reconcile_provider_results(
+            active_cfg, provider_results, now_utc, state=state, persist=False
         )
+        pace_reports = attach_pace_reports(
+            views,
+            state,
+            now_utc,
+            lookback_sec=active_cfg.pace.lookback_sec,
+            min_window_sec=active_cfg.pace.min_window_sec,
+            min_delta_pct=active_cfg.pace.min_delta_pct,
+        )
+        evaluate_and_dispatch_notifications(
+            cfg=active_cfg,
+            views=views,
+            pace_reports=pace_reports,
+            state=state,
+            now_utc=now_utc,
+            now_local=now_local,
+        )
+        try:
+            state = save_state_v3(active_cfg, state, now_utc=now_utc, preserve_disk_mute=True)
+        except Exception:
+            pass
+        ag = views.get("antigravity")
+        gemini_cli = views.get("gemini_cli")
+        codex = views.get("codex")
 
         render_dashboard(
             cfg=active_cfg,
@@ -120,6 +214,7 @@ def run_plugin(cfg: Optional[Config] = None, emit: Callable[[str], None] = print
             gemini_cli=gemini_cli,
             codex=codex,
             warnings=warnings,
+            muted_until=state.get("muted_until"),
             emit=emit,
         )
         return 0
@@ -139,8 +234,38 @@ def run_plugin(cfg: Optional[Config] = None, emit: Callable[[str], None] = print
         return 0
 
 
+def run_cli(
+    argv: Optional[Sequence[str]] = None,
+    cfg: Optional[Config] = None,
+    now_utc: Optional[datetime] = None,
+    emit: Callable[[str], None] = print,
+) -> int:
+    """Handle lightweight CLI actions (--mute, --unmute) or execute normal SwiftBar plugin run."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args:
+        cmd = args[0].strip()
+        if cmd == "--mute":
+            active_cfg = cfg if cfg is not None else load_config()
+            seconds = 3600
+            if len(args) >= 2:
+                try:
+                    seconds = max(60, min(86400 * 7, int(args[1])))
+                except ValueError:
+                    seconds = 3600
+            now_dt = now_utc if now_utc is not None else datetime.now(timezone.utc)
+            until_iso = (now_dt + timedelta(seconds=seconds)).astimezone(timezone.utc).isoformat(timespec="seconds")
+            update_muted_until(active_cfg, until_iso, now_dt)
+            return 0
+        if cmd == "--unmute":
+            active_cfg = cfg if cfg is not None else load_config()
+            now_dt = now_utc if now_utc is not None else datetime.now(timezone.utc)
+            update_muted_until(active_cfg, None, now_dt)
+            return 0
+    return run_plugin(cfg=cfg, emit=emit)
+
+
 def main() -> None:
-    raise SystemExit(run_plugin())
+    raise SystemExit(run_cli())
 
 
 if __name__ == "__main__":

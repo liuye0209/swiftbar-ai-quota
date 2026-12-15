@@ -12,7 +12,16 @@ from typing import Any, Dict, List, Optional
 from .. import __version__
 from ..config import Config
 from ..formatting import format_countdown, parse_iso_utc
-from ..security import append_error_log, build_remote_tls_context, sanitize_error_for_ui
+from ..security import append_error_log, build_remote_tls_context
+from .base import (
+    ERROR_NONE,
+    ERROR_PARSE,
+    ERROR_UNAVAILABLE,
+    FetchResult,
+    classify_exception,
+    make_error_result,
+    window_seconds_from_label,
+)
 
 
 def _window_name_from_seconds(raw_seconds: Any, fallback: str) -> str:
@@ -67,12 +76,14 @@ def _parse_rate_limit_windows(rl: Any, now: datetime) -> List[Dict[str, Any]]:
                 now.timestamp() + float(w["reset_after_seconds"]),
                 tz=timezone.utc,
             )
+        win_sec = int(round(float(lim_sec))) if isinstance(lim_sec, (int, float)) and lim_sec > 0 else window_seconds_from_label(label)
         sort_sec = int(lim_sec) if isinstance(lim_sec, (int, float)) and lim_sec > 0 else (slot_idx + 1) * 100000
         parsed.append((
             sort_sec,
             slot_idx,
             {
                 "window": label,
+                "window_sec": win_sec,
                 "pct": rem_pct,
                 "reset_dt": reset_dt,
                 "reset_str": format_countdown(reset_dt, now),
@@ -82,19 +93,21 @@ def _parse_rate_limit_windows(rl: Any, now: datetime) -> List[Dict[str, Any]]:
     return [item[2] for item in parsed]
 
 
-def fetch_codex_quota(cfg: Config, now: datetime) -> Optional[Dict[str, Any]]:
+def fetch_codex_result(cfg: Config, now: datetime) -> FetchResult:
     if not cfg.enable_codex:
-        return None
+        return FetchResult("codex", None, ERROR_UNAVAILABLE, "")
     if not os.path.isfile(cfg.codex_auth_path):
-        return None
+        return FetchResult("codex", None, ERROR_UNAVAILABLE, "")
     try:
         with open(cfg.codex_auth_path, "r", encoding="utf-8") as fh:
             auth = json.load(fh)
+        if not isinstance(auth, dict):
+            return make_error_result("codex", ERROR_PARSE, "凭证文件格式异常", home=cfg.home)
         tokens = auth.get("tokens") if isinstance(auth.get("tokens"), dict) else {}
         access_token = tokens.get("access_token") or auth.get("access_token")
         account_id = tokens.get("account_id") or auth.get("account_id")
         if not access_token:
-            return {"status": "api_key_only"}
+            return FetchResult("codex", {"status": "api_key_only"}, ERROR_NONE, "")
 
         headers = {
             "Authorization": f"Bearer {access_token}",
@@ -112,6 +125,8 @@ def fetch_codex_quota(cfg: Config, now: datetime) -> Optional[Dict[str, Any]]:
         ctx = build_remote_tls_context(cfg.ca_bundle)
         with urllib.request.urlopen(req, timeout=cfg.timeout_sec, context=ctx) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, dict):
+            return make_error_result("codex", ERROR_PARSE, "配额响应格式异常", home=cfg.home)
 
         windows = _parse_rate_limit_windows(data.get("rate_limit"), now)
 
@@ -136,19 +151,29 @@ def fetch_codex_quota(cfg: Config, now: datetime) -> Optional[Dict[str, Any]]:
 
         code_review_windows = _parse_rate_limit_windows(data.get("code_review_rate_limit"), now)
 
-        return {
-            "status": "ok",
-            "plan": str(data.get("plan_type") or "Codex"),
-            "windows": windows,
-            "additional_pools": additional_pools,
-            "code_review_windows": code_review_windows,
-        }
-    except urllib.error.HTTPError as exc:
-        if cfg.debug_mode:
-            append_error_log(cfg.log_path, f"codex_quota HTTP {exc.code}", home=cfg.home)
-        return {"status": "error", "error": f"HTTP {exc.code}"}
+        return FetchResult(
+            provider="codex",
+            snapshot={
+                "status": "ok",
+                "plan": str(data.get("plan_type") or "Codex"),
+                "windows": windows,
+                "additional_pools": additional_pools,
+                "code_review_windows": code_review_windows,
+            },
+            error_kind=ERROR_NONE,
+            error_summary="",
+        )
     except Exception as exc:
-        safe_err = sanitize_error_for_ui(exc, cfg.home)
+        kind, safe_err = classify_exception(exc, home=cfg.home)
         if cfg.debug_mode:
-            append_error_log(cfg.log_path, f"codex_quota error: {safe_err}", home=cfg.home)
-        return {"status": "error", "error": safe_err}
+            append_error_log(cfg.log_path, f"codex_quota error ({kind}): {safe_err}", home=cfg.home)
+        return make_error_result("codex", kind, safe_err, home=cfg.home)
+
+
+def fetch_codex_quota(cfg: Config, now: datetime) -> Optional[Dict[str, Any]]:
+    res = fetch_codex_result(cfg, now)
+    if res.ok:
+        return res.snapshot
+    if res.error_kind == ERROR_UNAVAILABLE:
+        return None
+    return {"status": "error", "error": res.error_summary or "未知错误"}

@@ -6,6 +6,7 @@ import os
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .analytics.pace import PaceReport, format_duration_compact
 from .config import Config
 from .formatting import (
     COLOR_ACCENT_BLUE,
@@ -22,6 +23,7 @@ from .formatting import (
     FONT_UI,
     format_tokens_short,
     group_icon_and_short,
+    parse_iso_utc,
     pick_group_headline_pct,
     progress_bar,
     quota_text_color,
@@ -160,6 +162,45 @@ def _short_pool_tag(short_name: str) -> str:
     return s
 
 
+def _pace_inline_tag(item: Dict[str, Any]) -> str:
+    pace = item.get("pace")
+    if isinstance(pace, PaceReport) and pace.status == "at_risk" and pace.eta_to_limit_sec is not None:
+        return f"  🔥 ~{format_duration_compact(pace.eta_to_limit_sec)}触顶"
+    return ""
+
+
+def _pace_tooltip_suffix(item: Dict[str, Any]) -> str:
+    pace = item.get("pace")
+    if not isinstance(pace, PaceReport):
+        return ""
+    parts: List[str] = []
+    if pace.burn_rate_per_hour is not None:
+        parts.append(f"消耗速率 {pace.burn_rate_per_hour:.1f}%/h")
+    if pace.status == "at_risk" and pace.eta_to_limit_sec is not None:
+        parts.append(f"预计 {format_duration_compact(pace.eta_to_limit_sec)} 触顶")
+    elif pace.status == "sustainable":
+        parts.append("当前速率可持续至重置")
+    if pace.expected_pct is not None and pace.pace_delta_pct is not None:
+        sign = "+" if pace.pace_delta_pct >= 0 else ""
+        parts.append(f"均匀基准 {pace.expected_pct:.0f}% ({sign}{pace.pace_delta_pct:.1f}%)")
+    return (" · " + " · ".join(parts)) if parts else ""
+
+
+def _provider_cache_tag(data: Dict[str, Any]) -> str:
+    if data.get("stale_badge"):
+        return f" · {safe_str(data['stale_badge'])}"
+    if data.get("cached") and data.get("cached_at"):
+        return f" · 缓存于 {safe_str(data['cached_at'])}"
+    return ""
+
+
+def _render_stale_error_note(cfg: Config, data: Dict[str, Any], emit: Callable[[str], None]) -> None:
+    fb_raw = data.get("fallback_error")
+    if fb_raw:
+        fb = safe_str(redact_sensitive_text(str(fb_raw), cfg.home, max_len=80))
+        emit(f"--⚠️ 实时拉取失败 ({fb})，当前展示陈旧缓存 | {FONT_UI} color={COLOR_MUTED}")
+
+
 def render_quota_section(
     cfg: Config,
     ag: Optional[Dict[str, Any]],
@@ -170,13 +211,20 @@ def render_quota_section(
 ) -> None:
     # --- Card 2: Antigravity Quota ---
     if cfg.enable_antigravity:
-        if ag:
+        if ag and ag.get("state") == "reauth_required":
+            err = safe_str(redact_sensitive_text(str(ag.get("error") or "凭证已过期"), cfg.home, max_len=80))
+            emit(f"🔑 Antigravity 需重新授权 ({err}) | {FONT_HEADER} color={COLOR_CRITICAL_RED}")
+        elif ag and ag.get("state") == "error":
+            err = safe_str(redact_sensitive_text(str(ag.get("error") or "采集失败"), cfg.home, max_len=80))
+            emit(f"⚠️ Antigravity 读取失败: {err} | {FONT_HEADER} color={COLOR_WARN_ORANGE}")
+        elif ag:
             ag_min = _ag_own_min_pct(ag)
             badge = status_badge(ag_min if ag_min is not None else min_headline)
-            cache_tag = f" · 缓存于 {ag['cached_at']}" if ag.get("cached") else ""
+            cache_tag = _provider_cache_tag(ag)
             emit(
                 f"⚡ Antigravity 实时配额 · {safe_str(ag['plan_name'])}{cache_tag}  ({badge}) | {FONT_HEADER} color={COLOR_ACCENT_BLUE}"
             )
+            _render_stale_error_note(cfg, ag, emit)
             if ag.get("groups"):
                 for g in ag["groups"]:
                     icon, short = group_icon_and_short(g["name"])
@@ -196,10 +244,11 @@ def render_quota_section(
                         bar = progress_bar(pct, width=10)
                         col = quota_text_color(pct)
                         tip = safe_tooltip(
-                            f"{short} {w_lbl} · 剩余 {pct_txt.strip()} ({used_txt}) · 重置: {b['reset_str']}"
+                            f"{short} {w_lbl} · 剩余 {pct_txt.strip()} ({used_txt}) · 重置: {b['reset_str']}{_pace_tooltip_suffix(b)}"
                         )
+                        pace_tag = _pace_inline_tag(b)
                         emit(
-                            f'  {dot} {w_lbl}  {bar}  {pct_txt}  ⏱ {safe_str(b["reset_str"])} | {FONT_MONO} trim=false color={col} tooltip="{tip}"'
+                            f'  {dot} {w_lbl}  {bar}  {pct_txt}  ⏱ {safe_str(b["reset_str"])}{safe_str(pace_tag)} | {FONT_MONO} trim=false color={col} tooltip="{tip}"'
                         )
 
             if ag.get("credits"):
@@ -243,36 +292,54 @@ def render_quota_section(
         emit(f"⚡ Antigravity · 已在配置中禁用 | {FONT_UI} color={COLOR_MUTED}")
 
     # --- Card 3: Gemini CLI OAuth (if enabled & present) ---
-    if cfg.enable_gemini_oauth and gemini_cli and gemini_cli.get("buckets"):
-        emit("---")
-        cache_tag = f" · 缓存于 {gemini_cli['cached_at']}" if gemini_cli.get("cached") else ""
-        emit(f"♊ Gemini CLI OAuth{cache_tag} | {FONT_SUBHEADER} color={COLOR_ACCENT_BLUE}")
-        for b in gemini_cli["buckets"]:
-            pct = b["pct"]
-            pct_txt = f"{pct:5.1f}%" if pct is not None else "  N/A "
-            col = quota_text_color(pct)
-            tip = safe_tooltip(f"Gemini CLI {b['label']} · 剩余 {pct_txt.strip()} · 重置: {b['reset_str']}")
-            emit(
-                f'  {status_dot(pct)} {safe_str(b["label"]):<22} {progress_bar(pct, 8)}  {pct_txt}  ⏱ {safe_str(b["reset_str"])} | {FONT_MONO} trim=false color={col} tooltip="{tip}"'
-            )
+    if cfg.enable_gemini_oauth and gemini_cli:
+        if gemini_cli.get("state") == "reauth_required":
+            emit("---")
+            err = safe_str(redact_sensitive_text(str(gemini_cli.get("error") or "凭证已过期"), cfg.home, max_len=80))
+            emit(f"🔑 Gemini CLI OAuth · 需重新授权 ({err}) | {FONT_SUBHEADER} color={COLOR_CRITICAL_RED}")
+        elif gemini_cli.get("state") == "error":
+            emit("---")
+            err = safe_str(redact_sensitive_text(str(gemini_cli.get("error") or "读取失败"), cfg.home, max_len=80))
+            emit(f"⚠️ Gemini CLI OAuth 读取失败: {err} | {FONT_UI} color={COLOR_WARN_ORANGE}")
+        elif gemini_cli.get("buckets"):
+            emit("---")
+            cache_tag = _provider_cache_tag(gemini_cli)
+            emit(f"♊ Gemini CLI OAuth{cache_tag} | {FONT_SUBHEADER} color={COLOR_ACCENT_BLUE}")
+            _render_stale_error_note(cfg, gemini_cli, emit)
+            for b in gemini_cli["buckets"]:
+                pct = b["pct"]
+                pct_txt = f"{pct:5.1f}%" if pct is not None else "  N/A "
+                col = quota_text_color(pct)
+                tip = safe_tooltip(
+                    f"Gemini CLI {b['label']} · 剩余 {pct_txt.strip()} · 重置: {b['reset_str']}{_pace_tooltip_suffix(b)}"
+                )
+                pace_tag = _pace_inline_tag(b)
+                emit(
+                    f'  {status_dot(pct)} {safe_str(b["label"]):<22} {progress_bar(pct, 8)}  {pct_txt}  ⏱ {safe_str(b["reset_str"])}{safe_str(pace_tag)} | {FONT_MONO} trim=false color={col} tooltip="{tip}"'
+                )
 
     # --- Card 4: Codex CLI (if enabled) ---
     if cfg.enable_codex:
         if codex:
             emit("---")
-            if codex.get("status") == "ok":
+            if codex.get("state") == "reauth_required":
+                err = safe_str(redact_sensitive_text(str(codex.get("error") or "凭证已过期"), cfg.home, max_len=80))
+                emit(f"🔑 Codex CLI · 需重新授权 ({err}) | {FONT_SUBHEADER} color={COLOR_CRITICAL_RED}")
+            elif codex.get("status") == "ok" and codex.get("state") != "error":
                 plan = safe_str(str(codex.get("plan", "Codex")))
-                cache_tag = f" · 缓存于 {codex['cached_at']}" if codex.get("cached") else ""
+                cache_tag = _provider_cache_tag(codex)
                 emit(f"⚡ Codex CLI · {plan}{cache_tag} | {FONT_SUBHEADER} color={COLOR_ACCENT_GREEN}")
+                _render_stale_error_note(cfg, codex, emit)
                 for w in codex.get("windows") or []:
                     w_lbl = window_label(w["window"])
                     pct = w["pct"]
                     col = quota_text_color(pct)
                     tip = safe_tooltip(
-                        f"Codex {w_lbl} · 剩余 {pct:.1f}% (已用 {max(0.0, 100.0 - pct):.1f}%) · 重置: {w['reset_str']}"
+                        f"Codex {w_lbl} · 剩余 {pct:.1f}% (已用 {max(0.0, 100.0 - pct):.1f}%) · 重置: {w['reset_str']}{_pace_tooltip_suffix(w)}"
                     )
+                    pace_tag = _pace_inline_tag(w)
                     emit(
-                        f'  {status_dot(pct)} {w_lbl}  {progress_bar(pct, 10)}  {pct:5.1f}%  ⏱ {safe_str(w["reset_str"])} | {FONT_MONO} trim=false color={col} tooltip="{tip}"'
+                        f'  {status_dot(pct)} {w_lbl}  {progress_bar(pct, 10)}  {pct:5.1f}%  ⏱ {safe_str(w["reset_str"])}{safe_str(pace_tag)} | {FONT_MONO} trim=false color={col} tooltip="{tip}"'
                     )
                 for pool in codex.get("additional_pools") or []:
                     p_name = safe_str(pool.get("name") or "Extra")
@@ -281,24 +348,23 @@ def render_quota_section(
                         pct = w["pct"]
                         col = quota_text_color(pct)
                         tip = safe_tooltip(
-                            f"Codex {p_name} {w_lbl} · 剩余 {pct:.1f}% (已用 {max(0.0, 100.0 - pct):.1f}%) · 重置: {w['reset_str']}"
+                            f"Codex {p_name} {w_lbl} · 剩余 {pct:.1f}% (已用 {max(0.0, 100.0 - pct):.1f}%) · 重置: {w['reset_str']}{_pace_tooltip_suffix(w)}"
                         )
+                        pace_tag = _pace_inline_tag(w)
                         emit(
-                            f'  {status_dot(pct)} {p_name} ({w_lbl})  {progress_bar(pct, 8)}  {pct:5.1f}%  ⏱ {safe_str(w["reset_str"])} | {FONT_MONO_SM} trim=false color={col} tooltip="{tip}"'
+                            f'  {status_dot(pct)} {p_name} ({w_lbl})  {progress_bar(pct, 8)}  {pct:5.1f}%  ⏱ {safe_str(w["reset_str"])}{safe_str(pace_tag)} | {FONT_MONO_SM} trim=false color={col} tooltip="{tip}"'
                         )
                 for w in codex.get("code_review_windows") or []:
                     w_lbl = window_label(w["window"])
                     pct = w["pct"]
                     col = quota_text_color(pct)
                     tip = safe_tooltip(
-                        f"Codex Code Review {w_lbl} · 剩余 {pct:.1f}% (已用 {max(0.0, 100.0 - pct):.1f}%) · 重置: {w['reset_str']}"
+                        f"Codex Code Review {w_lbl} · 剩余 {pct:.1f}% (已用 {max(0.0, 100.0 - pct):.1f}%) · 重置: {w['reset_str']}{_pace_tooltip_suffix(w)}"
                     )
+                    pace_tag = _pace_inline_tag(w)
                     emit(
-                        f'  {status_dot(pct)} Review ({w_lbl})  {progress_bar(pct, 8)}  {pct:5.1f}%  ⏱ {safe_str(w["reset_str"])} | {FONT_MONO_SM} trim=false color={col} tooltip="{tip}"'
+                        f'  {status_dot(pct)} Review ({w_lbl})  {progress_bar(pct, 8)}  {pct:5.1f}%  ⏱ {safe_str(w["reset_str"])}{safe_str(pace_tag)} | {FONT_MONO_SM} trim=false color={col} tooltip="{tip}"'
                     )
-                if codex.get("fallback_error"):
-                    fb = safe_str(redact_sensitive_text(str(codex["fallback_error"]), cfg.home, max_len=60))
-                    emit(f"--实时拉取失败 ({fb})，当前展示缓存快照 | {FONT_UI} color={COLOR_MUTED}")
             elif codex.get("status") == "api_key_only":
                 emit(f"⚡ Codex CLI · API Key 模式 (无订阅配额) | {FONT_UI} color={COLOR_MUTED}")
             else:
@@ -310,6 +376,12 @@ def render_quota_section(
             emit(f"⚡ Codex CLI · 未检测到 {safe_str(display_auth)} | {FONT_MONO_SM} color={COLOR_MUTED}")
 
 
+def _is_usable_for_headline(data: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(data, dict):
+        return False
+    return data.get("state") not in ("error", "reauth_required")
+
+
 def compute_headline_summary(
     ag: Optional[Dict[str, Any]],
     gemini_cli: Optional[Dict[str, Any]],
@@ -318,7 +390,7 @@ def compute_headline_summary(
     quota_parts: List[str] = []
     min_headline: Optional[float] = None
 
-    if ag and ag.get("groups"):
+    if _is_usable_for_headline(ag) and ag and ag.get("groups"):
         entries: List[Tuple[str, str, float]] = []
         icon_counts: Dict[str, int] = {}
         for g in ag["groups"]:
@@ -334,7 +406,7 @@ def compute_headline_summary(
                 quota_parts.append(f"{icon}{tag} {pct:.0f}%")
             else:
                 quota_parts.append(f"{icon}{pct:.0f}%")
-    elif ag and ag.get("models"):
+    elif _is_usable_for_headline(ag) and ag and ag.get("models"):
         pool_pcts: Dict[str, List[float]] = {}
         pool_order: List[str] = []
         for m in ag["models"]:
@@ -367,14 +439,14 @@ def compute_headline_summary(
                 quota_parts.append(f"{icon}{tag} {p:.0f}%")
             else:
                 quota_parts.append(f"{icon}{p:.0f}%")
-    elif gemini_cli and gemini_cli.get("buckets"):
+    elif _is_usable_for_headline(gemini_cli) and gemini_cli and gemini_cli.get("buckets"):
         pcts = [float(b["pct"]) for b in gemini_cli["buckets"] if b.get("pct") is not None]
         if pcts:
             p = min(pcts)
             quota_parts.append(f"♊{p:.0f}%")
             min_headline = p if min_headline is None else min(min_headline, p)
 
-    if codex and codex.get("status") == "ok" and codex.get("windows"):
+    if _is_usable_for_headline(codex) and codex and codex.get("status") == "ok" and codex.get("windows"):
         c_pcts = [float(w["pct"]) for w in codex["windows"] if w.get("pct") is not None]
         if c_pcts:
             c_pct = min(c_pcts)
@@ -392,6 +464,7 @@ def render_dashboard(
     gemini_cli: Optional[Dict[str, Any]],
     codex: Optional[Dict[str, Any]],
     warnings: Optional[List[str]] = None,
+    muted_until: Optional[str] = None,
     emit: Callable[[str], None] = print,
 ) -> None:
     quota_parts, min_headline = compute_headline_summary(ag, gemini_cli, codex)
@@ -407,6 +480,13 @@ def render_dashboard(
     )
     emit(f'{safe_str(title_text)} | {FONT_MONO} color={t_color} tooltip="{title_tip}"')
     emit("---")
+
+    if cfg.enable_gemini_oauth and gemini_cli and gemini_cli.get("state") == "reauth_required":
+        err = safe_str(redact_sensitive_text(str(gemini_cli.get("error") or "凭证已过期"), cfg.home, max_len=60))
+        emit(
+            f'🔑 Gemini CLI 需重新登录 ({err}) · 点击一键重新授权 | shell=/usr/bin/env param1=gemini terminal=true refresh=true {FONT_SUBHEADER} color={COLOR_CRITICAL_RED}'
+        )
+        emit("---")
 
     if warnings:
         for w in warnings:
@@ -481,6 +561,23 @@ def render_dashboard(
     src_note = f" · {safe_str(ag['source'])}" if (cfg.debug_mode and ag and ag.get("source")) else ""
     emit(f"🕒 更新于 {local_time_str}{src_note} | {FONT_MONO_SM} color={COLOR_MUTED}")
     emit(f"🔄 立即刷新 | refresh=true {FONT_UI}")
+
+    entry_param = escape_swiftbar_param(cfg.plugin_entry_path)
+    muted_dt = parse_iso_utc(muted_until) if muted_until else None
+    now_cmp = (
+        now_local.astimezone(muted_dt.tzinfo)
+        if (muted_dt is not None and muted_dt.tzinfo is not None and now_local.tzinfo is not None)
+        else now_local
+    )
+    if muted_dt is not None and now_cmp < muted_dt:
+        until_local = muted_dt.astimezone().strftime("%H:%M")
+        emit(
+            f'🔕 已静音至 {until_local} · 点击取消静音 | shell="{entry_param}" param1=--unmute terminal=false refresh=true {FONT_UI} color={COLOR_WARN_ORANGE}'
+        )
+    else:
+        emit(
+            f'🔕 静音通知 1 小时 | shell="{entry_param}" param1=--mute param2=3600 terminal=false refresh=true {FONT_UI}'
+        )
 
     stats_display = safe_tooltip(collapse_home_path(cfg.stats_path, cfg.home))
     stats_param = escape_swiftbar_param(cfg.stats_path)

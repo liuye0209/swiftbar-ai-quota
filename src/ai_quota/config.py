@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
-from typing import Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 
 DEFAULT_GEMINI_QUOTA_URL = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota"
+DEFAULT_GEMINI_TOKEN_URL = "https://oauth2.googleapis.com/token"
 DEFAULT_CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 SAFE_GUI_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
@@ -29,6 +31,16 @@ def _parse_float(raw: Optional[str], default: float, min_val: float, max_val: fl
     try:
         parsed = float(raw.strip())
     except ValueError:
+        return default
+    return max(min_val, min(max_val, parsed))
+
+
+def _parse_int(raw: Optional[str], default: int, min_val: int, max_val: int) -> int:
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        parsed = int(round(float(str(raw).strip())))
+    except (TypeError, ValueError):
         return default
     return max(min_val, min(max_val, parsed))
 
@@ -70,15 +82,60 @@ def _expand_path(raw: str, home: str) -> str:
     return os.path.abspath(os.path.expanduser(raw))
 
 
+def _load_json_config(path: str) -> Dict[str, Any]:
+    """Load optional JSON user config cleanly; malformed or missing files fall back to empty dict."""
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _parse_quiet_hours(raw: Any, default: Optional[Tuple[str, str]]) -> Optional[Tuple[str, str]]:
+    if raw is None:
+        return default
+    if raw == [] or raw == "" or raw is False:
+        return None
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        a, b = str(raw[0]).strip(), str(raw[1]).strip()
+        if a and b:
+            return (a, b)
+    return default
+
+
+@dataclass(frozen=True)
+class PaceConfig:
+    lookback_sec: int = 1800
+    min_window_sec: int = 300
+    min_delta_pct: float = 1.0
+    reset_tolerance_sec: int = 60
+
+
+@dataclass(frozen=True)
+class NotificationConfig:
+    enabled: bool = True
+    warn_pct: float = 80.0
+    critical_pct: float = 95.0
+    hysteresis_pct: float = 5.0
+    critical_eta_sec: int = 900
+    cooldown_sec: int = 1800
+    quiet_hours: Optional[Tuple[str, str]] = ("23:00", "08:00")
+
+
 @dataclass(frozen=True)
 class Config:
     home: str
     repo_root: str
     plugin_entry_path: str
     data_dir: str
+    config_path: str
     stats_path: str
     scan_cache_path: str
     quota_snapshot_path: str
+    state_path: str
     log_path: str
     legacy_stats_path: str
     enable_antigravity: bool
@@ -86,6 +143,9 @@ class Config:
     enable_codex: bool
     timeout_sec: float
     total_budget_sec: float
+    stale_ttl_sec: int
+    pace: PaceConfig
+    notifications: NotificationConfig
     allow_local_self_signed_tls: bool
     ca_bundle: Optional[str]
     debug_mode: bool
@@ -97,6 +157,9 @@ class Config:
     codex_auth_path: str
     ide_settings_path: str
     gemini_quota_url: str
+    gemini_token_url: str
+    gemini_oauth_client_id: Optional[str]
+    gemini_oauth_client_secret: Optional[str]
     codex_usage_url: str
 
 
@@ -207,14 +270,114 @@ def load_config(environ: Optional[Mapping[str, str]] = None) -> Config:
         25.0,
     )
 
+    raw_cfg_path = (get_val("AI_QUOTA_CONFIG_PATH", default="") or "").strip()
+    config_path = _expand_path(raw_cfg_path, home) if raw_cfg_path else os.path.join(data_dir, "config.json")
+    json_cfg = _load_json_config(config_path)
+
+    json_stale = json_cfg.get("stale_ttl_sec")
+    default_stale_ttl = _parse_int(
+        str(json_stale) if json_stale is not None else None,
+        21600,
+        60,
+        86400 * 7,
+    )
+    stale_ttl_sec = _parse_int(
+        get_val("AI_QUOTA_STALE_TTL_SEC", "VAR_STALE_TTL_SEC"),
+        default_stale_ttl,
+        60,
+        86400 * 7,
+    )
+
+    raw_pace = json_cfg.get("pace") if isinstance(json_cfg.get("pace"), dict) else {}
+    pace_cfg = PaceConfig(
+        lookback_sec=_parse_int(
+            str(raw_pace["lookback_sec"]) if "lookback_sec" in raw_pace else None,
+            1800,
+            300,
+            86400,
+        ),
+        min_window_sec=_parse_int(
+            str(raw_pace["min_window_sec"]) if "min_window_sec" in raw_pace else None,
+            300,
+            60,
+            3600,
+        ),
+        min_delta_pct=_parse_float(
+            str(raw_pace["min_delta_pct"]) if "min_delta_pct" in raw_pace else None,
+            1.0,
+            0.1,
+            50.0,
+        ),
+        reset_tolerance_sec=_parse_int(
+            str(raw_pace["reset_tolerance_sec"]) if "reset_tolerance_sec" in raw_pace else None,
+            60,
+            0,
+            600,
+        ),
+    )
+
+    raw_notif = json_cfg.get("notifications") if isinstance(json_cfg.get("notifications"), dict) else {}
+    json_notif_enabled = (
+        bool(raw_notif["enabled"])
+        if isinstance(raw_notif.get("enabled"), bool)
+        else _parse_bool(str(raw_notif["enabled"]) if "enabled" in raw_notif else None, True)
+    )
+    notif_enabled = _parse_bool(
+        get_val("AI_QUOTA_NOTIFICATIONS_ENABLED", "VAR_NOTIFICATIONS_ENABLED"),
+        json_notif_enabled,
+    )
+    notif_cfg = NotificationConfig(
+        enabled=notif_enabled,
+        warn_pct=_parse_float(
+            str(raw_notif["warn_pct"]) if "warn_pct" in raw_notif else None,
+            80.0,
+            1.0,
+            99.0,
+        ),
+        critical_pct=_parse_float(
+            str(raw_notif["critical_pct"]) if "critical_pct" in raw_notif else None,
+            95.0,
+            1.0,
+            100.0,
+        ),
+        hysteresis_pct=_parse_float(
+            str(raw_notif["hysteresis_pct"]) if "hysteresis_pct" in raw_notif else None,
+            5.0,
+            0.0,
+            50.0,
+        ),
+        critical_eta_sec=_parse_int(
+            str(raw_notif["critical_eta_sec"]) if "critical_eta_sec" in raw_notif else None,
+            900,
+            60,
+            86400,
+        ),
+        cooldown_sec=_parse_int(
+            str(raw_notif["cooldown_sec"]) if "cooldown_sec" in raw_notif else None,
+            1800,
+            0,
+            86400,
+        ),
+        quiet_hours=_parse_quiet_hours(raw_notif.get("quiet_hours"), ("23:00", "08:00"))
+        if "quiet_hours" in raw_notif
+        else ("23:00", "08:00"),
+    )
+
+    raw_gem_oauth = json_cfg.get("gemini_oauth") if isinstance(json_cfg.get("gemini_oauth"), dict) else {}
+    json_gem_cid = str(raw_gem_oauth.get("client_id") or json_cfg.get("gemini_oauth_client_id") or "").strip()
+    json_gem_csec = str(raw_gem_oauth.get("client_secret") or json_cfg.get("gemini_oauth_client_secret") or "").strip()
+    json_gem_turl = str(raw_gem_oauth.get("token_url") or json_cfg.get("gemini_token_url") or "").strip()
+
     return Config(
         home=home,
         repo_root=repo_root,
         plugin_entry_path=plugin_entry_path,
         data_dir=data_dir,
+        config_path=config_path,
         stats_path=os.path.join(data_dir, "token_stats.json"),
         scan_cache_path=os.path.join(data_dir, "scan_cache.json"),
         quota_snapshot_path=os.path.join(data_dir, "quota_snapshot.json"),
+        state_path=os.path.join(data_dir, "state_v3.json"),
         log_path=os.path.join(data_dir, "plugin.log"),
         legacy_stats_path=os.path.join(home, ".config", "swiftbar_token_stats.json"),
         enable_antigravity=_parse_bool(get_val("AI_QUOTA_ENABLE_ANTIGRAVITY", "VAR_ENABLE_ANTIGRAVITY"), True),
@@ -222,6 +385,9 @@ def load_config(environ: Optional[Mapping[str, str]] = None) -> Config:
         enable_codex=_parse_bool(get_val("AI_QUOTA_ENABLE_CODEX", "VAR_ENABLE_CODEX"), True),
         timeout_sec=timeout_sec,
         total_budget_sec=total_budget_sec,
+        stale_ttl_sec=stale_ttl_sec,
+        pace=pace_cfg,
+        notifications=notif_cfg,
         allow_local_self_signed_tls=_parse_bool(
             get_val("AI_QUOTA_ALLOW_LOCAL_SELF_SIGNED_TLS", "VAR_ALLOW_LOCAL_SELF_SIGNED_TLS"),
             True,
@@ -236,5 +402,11 @@ def load_config(environ: Optional[Mapping[str, str]] = None) -> Config:
         codex_auth_path=codex_auth_path,
         ide_settings_path=ide_settings_path,
         gemini_quota_url=(get_val("AI_QUOTA_GEMINI_QUOTA_URL", default=DEFAULT_GEMINI_QUOTA_URL) or DEFAULT_GEMINI_QUOTA_URL).strip(),
+        gemini_token_url=(
+            get_val("AI_QUOTA_GEMINI_TOKEN_URL", default=json_gem_turl or DEFAULT_GEMINI_TOKEN_URL)
+            or DEFAULT_GEMINI_TOKEN_URL
+        ).strip(),
+        gemini_oauth_client_id=(get_val("AI_QUOTA_GEMINI_OAUTH_CLIENT_ID", default=json_gem_cid) or "").strip() or None,
+        gemini_oauth_client_secret=(get_val("AI_QUOTA_GEMINI_OAUTH_CLIENT_SECRET", default=json_gem_csec) or "").strip() or None,
         codex_usage_url=(get_val("AI_QUOTA_CODEX_USAGE_URL", default=DEFAULT_CODEX_USAGE_URL) or DEFAULT_CODEX_USAGE_URL).strip(),
     )
