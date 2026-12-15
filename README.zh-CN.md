@@ -42,9 +42,10 @@
 📁 在访达中显示数据文件
 ```
 
-> **建议补充的实机截图清单（`docs/screenshots/`）**：
-> - [ ] `menubar-dark.png`：macOS 深色模式下展开的 SwiftBar 下拉菜单（隐藏账号标识）
-> - [ ] `menubar-light.png`：macOS 浅色模式下展开的下拉菜单，展示 `#LightHex,#DarkHex` 双色对比效果
+<!-- 建议补充的实机截图清单（docs/screenshots/）：
+- [ ] menubar-dark.png：macOS 深色模式下展开的 SwiftBar 下拉菜单（隐藏账号标识）
+- [ ] menubar-light.png：macOS 浅色模式下展开的下拉菜单，展示 `#LightHex,#DarkHex` 双色对比效果
+-->
 
 ## 核心痛点与特性
 
