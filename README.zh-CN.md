@@ -42,11 +42,6 @@
 📁 在访达中显示数据文件
 ```
 
-<!-- 建议补充的实机截图清单（docs/screenshots/）：
-- [ ] menubar-dark.png：macOS 深色模式下展开的 SwiftBar 下拉菜单（隐藏账号标识）
-- [ ] menubar-light.png：macOS 浅色模式下展开的下拉菜单，展示 `#LightHex,#DarkHex` 双色对比效果
--->
-
 ## 核心痛点与特性
 
 在本地同时使用多个 AI 编码工具时，各工具的滚动配额重置时间与历史 Token 消耗分散在各自的 SQLite/JSON 状态库与接口中，缺少统一视图。
