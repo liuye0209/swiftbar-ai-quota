@@ -10,6 +10,49 @@
 
 面向 macOS [SwiftBar](https://github.com/swiftbar/SwiftBar) 的实时 AI 配额监控与本地持久化 Token 统计插件，支持 **Google Antigravity**、**Gemini CLI** 与 **Codex CLI**。零第三方依赖、纯标准库实现，默认采用本地优先与最小权限脱敏设计。
 
+| | |
+| :--- | :--- |
+| **安装** | [`./scripts/install.sh`](#一键安装软链接部署) |
+| **配置** | [`AI_QUOTA_*` / `config.json`](#配置说明表) |
+| **特性** | [核心特性](#核心痛点与特性) · [架构](#架构与工程安全设计) |
+
+## 目录
+
+- [核心痛点与特性](#核心痛点与特性)
+- [状态栏预览](#状态栏预览)
+- [架构与工程安全设计](#架构与工程安全设计)
+- [快速开始](#快速开始)
+- [配置说明表](#配置说明表)
+- [本地验证与测试](#本地验证与测试)
+- [路线图](#路线图)
+- [许可证](#许可证)
+
+## 核心痛点与特性
+
+在本地同时使用多个 AI 编码工具时，各工具的滚动配额重置时间与历史 Token 消耗分散在各自的 SQLite/JSON 状态库与接口中，缺少统一视图。
+
+### 一览
+
+| 能力 | 你能得到什么 |
+| :--- | :--- |
+| **多工具统一视图** | Antigravity + Gemini CLI + Codex CLI 聚合到同一菜单栏入口 |
+| **持久化 Token 统计** | 今日 / 本月 / 本年总量，重启与日志清理后不丢失 |
+| **浅色/深色双模** | SwiftBar 原生 `#LightHex,#DarkHex` 自适应排版 |
+| **陈旧缓存与故障隔离** | 按源保底并展示 `~Xm前` 角标；单源异常不影响其他源 |
+| **Gemini OAuth 续期** | 无锁快路径 + flock 双检，菜单一键重登 |
+| **消耗速率与 ETA** | 按 Pool 采样，`at_risk` 时提示预计触顶倒计时 |
+| **分级通知** | 带回滞告警 + 勿扰时段 + 一键静音 / 取消静音 |
+
+### 特性详解
+
+- **多工具统一状态栏视图**：在一个 macOS 菜单栏入口中聚合 **Google Antigravity**、**Gemini CLI** 与 **Codex CLI** 的实时配额与本地用量。
+- **持久化今日/本月/本年 Token 统计**：聚合 Antigravity 本地 SQLite（并查集 Union-Find 跨根目录去重）、Codex CLI 状态库与 Gemini CLI 对话会话，按日单调合并落盘，应用重启或历史日志清理后数据不丢失。
+- **浅色/深色双模自适应**：采用 SwiftBar 原生 `#LightHex,#DarkHex` 双色语法与 Menlo / PingFangSC 字体排版。
+- **单源陈旧缓存保底与故障隔离（v1.2.0）**：配额状态统一持久化至 `state_v3.json`（自动从旧版 `quota_snapshot.json` 平滑迁移）。单源遇到网络抖动或解析异常时，按 Pool 粒度过滤掉已过 `reset_at` 或超过 `stale_ttl_sec` 的过期窗口，保留有效旧快照并展示 `~Xm前` 角标与折叠脱敏报错；单源异常绝不影响其他正常数据源。
+- **Gemini OAuth 自动续期与一键重登（v1.2.0）**：采用无锁快路径（距过期 >300s 直接复用）与 `fcntl.flock` 双检排他锁避免并发刷新触发 Token Rotation 作废；HTTP 401 自动触发单次强制刷新重试；无损 `0600` 原子回写原凭据文件；遇到 `invalid_grant` 自动开启 6 小时熔断（检测到本地凭据更新立即自动解熔断），并在下拉菜单顶部提供一键重新登录入口。
+- **消耗速率与触顶 ETA 预测（v1.2.0）**：仅基于 `ok` 新鲜结果维护每 Pool 最多 60 条环形采样，遇窗口重置自动截断旧样本，以 30 分钟回溯内最早有效点（`>=300s` 且增量 `>=1.0%`）过滤量化抖动；单样本冷启动即可提供均匀消耗基准线，预计早于重置触顶（`at_risk`）时直接提示预计触顶倒计时。
+- **macOS 分级通知与一键静音（v1.2.0）**：按 `provider + pool_id` 独立维护带回滞状态机（预警 80% / 危急 95% 或 ETA ≤15m / 触顶 100% / 耗尽后新窗口恢复通知），支持冷却时间、同日及跨午夜勿扰时段，优先调用 `terminal-notifier`（含 Homebrew 路径显式探测）或参数防注入的 `osascript`（`on run argv`），并在菜单栏底部提供一键“静音 1 小时 / 取消静音”。
+
 ## 状态栏预览
 
 ```text
@@ -41,18 +84,6 @@
 📂 打开统计数据文件
 📁 在访达中显示数据文件
 ```
-
-## 核心痛点与特性
-
-在本地同时使用多个 AI 编码工具时，各工具的滚动配额重置时间与历史 Token 消耗分散在各自的 SQLite/JSON 状态库与接口中，缺少统一视图。
-
-- **多工具统一状态栏视图**：在一个 macOS 菜单栏入口中聚合 **Google Antigravity**、**Gemini CLI** 与 **Codex CLI** 的实时配额与本地用量。
-- **持久化今日/本月/本年 Token 统计**：聚合 Antigravity 本地 SQLite（并查集 Union-Find 跨根目录去重）、Codex CLI 状态库与 Gemini CLI 对话会话，按日单调合并落盘，应用重启或历史日志清理后数据不丢失。
-- **浅色/深色双模自适应**：采用 SwiftBar 原生 `#LightHex,#DarkHex` 双色语法与 Menlo / PingFangSC 字体排版。
-- **单源陈旧缓存保底与故障隔离（v1.2.0）**：配额状态统一持久化至 `state_v3.json`（自动从旧版 `quota_snapshot.json` 平滑迁移）。单源遇到网络抖动或解析异常时，按 Pool 粒度过滤掉已过 `reset_at` 或超过 `stale_ttl_sec` 的过期窗口，保留有效旧快照并展示 `~Xm前` 角标与折叠脱敏报错；单源异常绝不影响其他正常数据源。
-- **Gemini OAuth 自动续期与一键重登（v1.2.0）**：采用无锁快路径（距过期 >300s 直接复用）与 `fcntl.flock` 双检排他锁避免并发刷新触发 Token Rotation 作废；HTTP 401 自动触发单次强制刷新重试；无损 `0600` 原子回写原凭据文件；遇到 `invalid_grant` 自动开启 6 小时熔断（检测到本地凭据更新立即自动解熔断），并在下拉菜单顶部提供一键重新登录入口。
-- **消耗速率与触顶 ETA 预测（v1.2.0）**：仅基于 `ok` 新鲜结果维护每 Pool 最多 60 条环形采样，遇窗口重置自动截断旧样本，以 30 分钟回溯内最早有效点（`>=300s` 且增量 `>=1.0%`）过滤量化抖动；单样本冷启动即可提供均匀消耗基准线，预计早于重置触顶（`at_risk`）时直接提示预计触顶倒计时。
-- **macOS 分级通知与一键静音（v1.2.0）**：按 `provider + pool_id` 独立维护带回滞状态机（预警 80% / 危急 95% 或 ETA ≤15m / 触顶 100% / 耗尽后新窗口恢复通知），支持冷却时间、同日及跨午夜勿扰时段，优先调用 `terminal-notifier`（含 Homebrew 路径显式探测）或参数防注入的 `osascript`（`on run argv`），并在菜单栏底部提供一键“静音 1 小时 / 取消静音”。
 
 ## 架构与工程安全设计
 
@@ -92,9 +123,11 @@ swiftbar-ai-quota/
 
 ### 环境要求
 
-- **macOS** 与 [SwiftBar](https://github.com/swiftbar/SwiftBar)（`brew install --cask swiftbar`）
-- **Python 3.9+**（Homebrew Python 或 Xcode Command Line Tools 自带 Python）
-- 本地已安装以下任一工具：Google Antigravity、Gemini CLI 或 Codex CLI
+| 要求 | 说明 |
+| :--- | :--- |
+| **macOS** + [SwiftBar](https://github.com/swiftbar/SwiftBar) | `brew install --cask swiftbar` |
+| **Python 3.9+** | Homebrew Python 或 Xcode Command Line Tools 自带 Python |
+| **支持的本地工具** | 以下任一：Google Antigravity、Gemini CLI 或 Codex CLI |
 
 ### 一键安装（软链接部署）
 
@@ -104,7 +137,12 @@ cd swiftbar-ai-quota
 ./scripts/install.sh
 ```
 
-`scripts/install.sh` 会自动完成插件目录检测、仓库权限加固（入口与脚本 `0755`、`src/**/*.py` `0644`）、旧版单文件插件备份（至 `~/.config/swiftbar-ai-quota/backups/`）以及软链接部署。
+`scripts/install.sh` 会自动完成：
+
+1. 检测 SwiftBar 插件目录（`defaults read com.ameba.SwiftBar PluginDirectory`，回退 `~/.swiftbar`）。
+2. 加固仓库权限：入口与脚本 `0755`，`src/**/*.py` `0644`。
+3. 备份旧版单文件 `ai_quota*.py` 插件至 `~/.config/swiftbar-ai-quota/backups/`（`0700` / `0600`）。
+4. 创建软链接 `<plugin-dir>/ai_quota.<interval>.sh -> <repo>/plugin/ai_quota.2m.sh`，并清理过期周期的旧链接。
 
 | 安装脚本参数 / 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -131,21 +169,43 @@ open -g "swiftbar://refreshplugin?name=ai_quota"
 
 ## 配置说明表
 
-`src/ai_quota/config.py` 按严格优先级加载配置：`AI_QUOTA_*` 环境变量 > SwiftBar `<xbar.var>`（`VAR_*`）> `~/.config/swiftbar-ai-quota/config.json` 与 `~/.config/swiftbar-ai-quota/.env` > `<repo>/.env`（见 [`.env.example`](./.env.example)）> 内置默认值。
+`src/ai_quota/config.py` 按严格优先级加载配置：
+
+```text
+AI_QUOTA_* 环境变量
+  > SwiftBar <xbar.var>（VAR_*）
+  > ~/.config/swiftbar-ai-quota/config.json 与 ~/.config/swiftbar-ai-quota/.env
+  > <repo>/.env   （见 .env.example）
+  > 内置默认值
+```
+
+> 注：`AI_QUOTA_REPO_ROOT` 与 `AI_QUOTA_PLUGIN_ENTRY` 由入口脚本 `plugin/ai_quota.2m.sh` 在运行时自动注入，通常无需手动设置。
+
+### 功能开关
 
 | 环境变量名 | 对应 SwiftBar `<xbar.var>` | 默认值 | 用途说明 |
 | :--- | :--- | :--- | :--- |
 | `AI_QUOTA_ENABLE_ANTIGRAVITY` | `VAR_ENABLE_ANTIGRAVITY` | `true` | 启用 Antigravity 本地 Daemon 配额与 SQLite 扫描 |
 | `AI_QUOTA_ENABLE_GEMINI_OAUTH` | `VAR_ENABLE_GEMINI_OAUTH` | `true` | 启用 Gemini CLI OAuth 配额与本地会话扫描 |
 | `AI_QUOTA_ENABLE_CODEX` | `VAR_ENABLE_CODEX` | `true` | 启用 Codex CLI 订阅配额与本地 SQLite 扫描 |
+| `AI_QUOTA_NOTIFICATIONS_ENABLED` | `VAR_NOTIFICATIONS_ENABLED` | `true` | macOS 分级通知总开关 |
+| `AI_QUOTA_DEBUG_MODE` | `VAR_DEBUG_MODE` | `false` | 底部展示 Daemon 来源并开启脱敏错误日志 |
+| `AI_QUOTA_ALLOW_LOCAL_SELF_SIGNED_TLS` | `VAR_ALLOW_LOCAL_SELF_SIGNED_TLS` | `true` | 仅对回环地址本地 Daemon RPC 允许自签名 TLS |
+
+### 超时、预算与陈旧 TTL
+
+| 环境变量名 | 对应 SwiftBar `<xbar.var>` | 默认值 | 用途说明 |
+| :--- | :--- | :--- | :--- |
 | `AI_QUOTA_TIMEOUT_SEC` | `VAR_TIMEOUT_SEC` | `4.0`（范围 `1.0`–`15.0`） | 单次 HTTP 请求超时秒数 |
 | `AI_QUOTA_TOTAL_BUDGET_SEC` | `VAR_TOTAL_BUDGET_SEC` | `max(8.0, timeout + 3.0)`（`2.0`–`25.0`） | 并发任务总执行硬预算秒数 |
 | `AI_QUOTA_STALE_TTL_SEC` | `VAR_STALE_TTL_SEC` | `21600`（6 小时，`60`–`604800`） | 单源陈旧缓存最大保底有效秒数 |
-| `AI_QUOTA_NOTIFICATIONS_ENABLED` | `VAR_NOTIFICATIONS_ENABLED` | `true` | macOS 分级通知总开关 |
+
+### 路径与运行时覆写
+
+| 环境变量名 | 对应 SwiftBar `<xbar.var>` | 默认值 | 用途说明 |
+| :--- | :--- | :--- | :--- |
 | `AI_QUOTA_DATA_DIR` | `VAR_DATA_DIR` | `~/.config/swiftbar-ai-quota` | 自定义数据目录（`token_stats.json`、`scan_cache.json`、`state_v3.json`、`config.json`、`plugin.log`） |
 | `AI_QUOTA_CONFIG_PATH` | — | `<AI_QUOTA_DATA_DIR>/config.json` | 覆写 JSON 配置文件路径 |
-| `AI_QUOTA_ALLOW_LOCAL_SELF_SIGNED_TLS` | `VAR_ALLOW_LOCAL_SELF_SIGNED_TLS` | `true` | 仅对回环地址本地 Daemon RPC 允许自签名 TLS |
-| `AI_QUOTA_DEBUG_MODE` | `VAR_DEBUG_MODE` | `false` | 底部展示 Daemon 来源并开启脱敏错误日志 |
 | `AI_QUOTA_CA_BUNDLE` | — | *（空）* | 可选自定义 PEM CA 证书包路径 |
 | `AI_QUOTA_PYTHON` | — | *（自动探测 3.9+）* | 显式指定 Python 解释器路径 |
 | `AI_QUOTA_GEMINI_CREDS_PATH` | — | `~/.gemini/oauth_creds.json` | 覆写 Gemini CLI OAuth 凭据路径 |
@@ -158,8 +218,6 @@ open -g "swiftbar://refreshplugin?name=ai_quota"
 | `AI_QUOTA_IDE_SETTINGS_PATH` | — | `~/Library/Application Support/Antigravity IDE/User/settings.json` | 覆写菜单快捷打开的 IDE 设置路径 |
 | `AI_QUOTA_GEMINI_QUOTA_URL` | — | `https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota` | 覆写 Gemini CLI 配额接口 URL |
 | `AI_QUOTA_CODEX_USAGE_URL` | — | `https://chatgpt.com/backend-api/wham/usage` | 覆写 Codex CLI 用量接口 URL |
-
-> 注：`AI_QUOTA_REPO_ROOT` 与 `AI_QUOTA_PLUGIN_ENTRY` 由入口脚本 `plugin/ai_quota.2m.sh` 在运行时自动注入，通常无需手动设置。
 
 ### `config.json` 配置示例（`~/.config/swiftbar-ai-quota/config.json`）
 
