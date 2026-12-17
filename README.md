@@ -42,11 +42,6 @@ Real-time macOS menu bar quota monitor and persistent Today / Month / Year token
 📁 在访达中显示数据文件
 ```
 
-<!-- Recommended Screenshots to Add (docs/screenshots/):
-- [ ] menubar-dark.png: Expanded SwiftBar dropdown in macOS Dark Mode showing quota pools + Today/Month/Year bars (redact any account identifiers)
-- [ ] menubar-light.png: Expanded dropdown in macOS Light Mode demonstrating `#LightHex,#DarkHex` palette contrast
--->
-
 ## Why & Key Features
 
 When juggling multiple AI coding tools across local CLI sessions, quota resets and cumulative token consumption are scattered across opaque local databases and separate endpoints.
