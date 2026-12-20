@@ -1,4 +1,4 @@
-English | [简体中文](./README.zh-CN.md)
+English | [简体中文](./README.zh-CN.md) | [Changelog](./CHANGELOG.md)
 
 # SwiftBar AI Quota & Token Monitor
 
@@ -24,8 +24,8 @@ Real-time macOS menu bar quota monitor and persistent Today / Month / Year token
 ────────────────────────────────────────────────────
 📊 Token 消耗统计 · 时间维度
   📅 今日  Today  │   8.46M  ·     70 次   ▶ (Input / Cache Hit / Output / Reasoning / Source Breakdown)
-  📅 本月  Month  │  56.79M  ·    776 次  ≈$34.20 / ≈¥230  ▶ (Type & Source Costs / Recent 7-Day Trend Bars)
-  📅 本年  Year   │  56.79M  ·    776 次  ≈$34.20 / ≈¥230  ▶ (Type & Source Costs / Monthly Summary Bars)
+  📅 本月  Month  │  56.79M  ·    776 次  ≈$34.20 / ≈¥230  ▶ (Type & Source Costs / Recent 7-Day Daily Costs)
+  📅 本年  Year   │  56.79M  ·    776 次  ≈$34.20 / ≈¥230  ▶ (Type & Source Costs / Monthly Summary & Costs)
 ────────────────────────────────────────────────────
 ⚡ Antigravity 实时配额 · Pro  (🟢 额度正常)
 ♊ Gemini 配额池
@@ -49,6 +49,8 @@ Real-time macOS menu bar quota monitor and persistent Today / Month / Year token
 📁 在访达中显示数据文件
 ```
 
+> The menu bar appends today's compact `≈¥` spend (`¥0.00` when today's tokens are `0`) without altering quota status colors. Hovering over the menu bar item displays exact Today / Month / Year token counts and estimated USD / CNY spend in the tooltip.
+
 ## Why & Key Features
 
 When juggling multiple AI coding tools across local CLI sessions, quota resets and cumulative token consumption are scattered across opaque local databases and separate endpoints.
@@ -60,7 +62,7 @@ When juggling multiple AI coding tools across local CLI sessions, quota resets a
 - **Gemini OAuth Auto-Renewal & One-Click Re-Login (v1.2.0)**: Uses a lock-free fast path plus `fcntl.flock` double-checked locking to prevent concurrent `refresh_token` rotation races, retries once on HTTP 401, writes back `oauth_creds.json` losslessly at `0600`, opens a 6-hour circuit breaker on `invalid_grant` (auto-resetting as soon as local credentials update), and surfaces a one-click re-login item at the top of the menu when re-authorization is needed.
 - **Burn-Rate Pace & Limit ETA Prediction (v1.2.0)**: Tracks 60-point per-pool ring samples (fresh `ok` readings only), slices continuous windows across resets, filters short-interval / sub-1% quantization jitter, computes cold-start uniform burn baselines, and flags `at_risk` pools with countdown ETAs before reset.
 - **Tiered macOS Notifications & One-Click Mute (v1.2.0)**: Per-pool hysteresis state machine (`normal` → `warning` → `critical` → `exhausted` + post-exhaustion recovery alerts) with cooldown, same-day & cross-midnight quiet hours, `terminal-notifier` (or injection-safe `osascript` `on run argv`) delivery, and one-click `--mute` / `--unmute` menu actions.
-- **Daily / Monthly / Yearly USD & CNY Cost Estimation (v1.3.0)**: Estimates spending per source and token type (`input` / `cache_read` / `cache_write` / `output`) with automatic fallback pricing, caches live USD→CNY FX rates locally for 24 hours (short timeout ≤ 1.8s with stale-cache and built-in `7.25` offline fallback), formats CNY cleanly in approximate style (`¥0.00` / `≈¥0.48` / `≈¥199` / `≈¥2,317`), appends compact `≈¥` spend to the menu bar without altering quota status colors, and adds a top-of-menu Today Cost panel with tiered spending colors plus aligned USD/CNY columns across Month, Year, and daily/monthly history.
+- **Daily / Monthly / Yearly USD & CNY Cost Estimation (v1.3.0)**: Estimates spending per source and token type (`input` / `cache_read` / `cache_write` / `output`) with fallback pricing; appends compact `≈¥` spend to the menu bar (`¥0.00` at 0 tokens, preserving quota status colors) and shows Today / Month / Year totals and costs in the menu bar tooltip; adds a top-of-menu **Today Token Cost** (`💰 今日 Token 花费`) panel with tiered spend colors and per-source breakdown, plus cumulative per-source and daily/monthly history costs under Month and Year; rounds CNY in approximate style (`0` → `¥0.00`, `< ¥1` → two decimals `≈¥0.48`, `>= ¥1` → rounded integer `≈¥199` / `≈¥2,317`); caches live USD→CNY FX rates locally in `fx_rate_cache.json` (`0600`) for 24 hours with short timeout (`≤ 1.8s`), stale-cache fallback, and built-in `7.25` offline default.
 
 ## Architecture & Engineering Decisions
 
@@ -68,9 +70,9 @@ When juggling multiple AI coding tools across local CLI sessions, quota resets a
 
 ```text
 swiftbar-ai-quota/
-├── plugin/ai_quota.2m.sh        # [0755] SwiftBar wrapper: metadata, GUI $PATH/UTF-8 guard, Python 3.9+ probe, $@ forwarding
+├── plugin/ai_quota.2m.sh        # [0755] SwiftBar wrapper: metadata, GUI $PATH/UTF-8 guard, Python 3.9+ probe, --login-gemini launcher, $@ forwarding
 ├── src/ai_quota/                # [0644] Pure-stdlib Python package (never directly scanned by SwiftBar)
-│   ├── __main__.py              # 4-way ThreadPoolExecutor concurrency, hard time budget, --mute/--unmute CLI, fatal fallback
+│   ├── __main__.py              # 5-way ThreadPoolExecutor concurrency, hard time budget, --mute/--unmute CLI, fatal fallback
 │   ├── config.py                # Precedence-ordered config loader (AI_QUOTA_* > VAR_* > config.json / .env > defaults)
 │   ├── security.py              # 0700/0600 atomic JSON writes, SHA-256 cache keys, redaction, loopback TLS
 │   ├── protobuf_wire.py         # Built-in pure-Python Protobuf wire-format decoder
@@ -80,7 +82,7 @@ swiftbar-ai-quota/
 │   ├── analytics/               # Pure-function burn-rate pace/ETA prediction & USD/CNY token cost estimation (24h FX cache)
 │   ├── collectors/              # Local SQLite & JSON token collectors (Antigravity, Codex CLI, Gemini CLI)
 │   ├── providers/               # Unified FetchResult quota fetchers with feature toggles & error sanitization
-│   └── renderer.py              # SwiftBar v2 protocol renderer (stale badges, pace ETA, re-login & mute actions)
+│   └── renderer.py              # SwiftBar v2 protocol renderer (Today cost card, stale badges, pace ETA, re-login & mute actions)
 ├── scripts/
 │   ├── install.sh               # [0755] Permission hardening, legacy backup, symlink deployment
 │   └── uninstall.sh             # [0755] Safe symlink removal (preserves stats by default)
@@ -90,11 +92,11 @@ swiftbar-ai-quota/
 ### Engineering & Security Safeguards
 
 - **Zero Third-Party Dependencies**: Runs exclusively on the Python 3.9+ standard library (`sqlite3`, `urllib`, `ssl`, `concurrent.futures`, `json`), including a custom pure-Python Protobuf wire decoder (`protobuf_wire.py`) to eliminate virtualenvs and `pip` packaging drift.
-- **4-Way Concurrency & Hard Time Budget**: Runs token collection and all three quota providers concurrently via `ThreadPoolExecutor` under a hard wall-clock budget (`AI_QUOTA_TOTAL_BUDGET_SEC`, default `8.0s`) so one slow upstream never freezes SwiftBar on `Loading`.
+- **5-Way Concurrency & Hard Time Budget**: Runs token collection, 24h-cached FX rate resolution, and all three quota providers concurrently via `ThreadPoolExecutor` under a hard wall-clock budget (`AI_QUOTA_TOTAL_BUDGET_SEC`, default `8.0s`) so one slow upstream never freezes SwiftBar on `Loading`.
 - **SwiftBar GUI `$PATH` & Locale Hardening**: `plugin/ai_quota.2m.sh` declares `<swiftbar.environment>`, prepends `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, enforces UTF-8 (`PYTHONDONTWRITEBYTECODE=1`), and checks `xcode-select -p` before probing `/usr/bin/python3` so macOS never pops up the Command Line Tools installer.
 - **Owner-Only Persistence (`0700` / `0600`)**: Runtime state lives under `~/.config/swiftbar-ai-quota` (`0700`), with `token_stats.json`, `scan_cache.json`, `state_v3.json`, `quota_snapshot.json`, `fx_rate_cache.json`, lock files, and `plugin.log` written atomically at `0600`.
 - **Zero-Path-Leak Cache Keys**: `scan_cache.json` hashes canonical database paths with `sha256:` so local usernames and conversation UUIDs are never persisted in plaintext.
-- **Credential Redaction & Strict Loopback TLS**: Strips `Bearer` tokens, URL credentials, and home-directory prefixes from errors/logs; self-signed TLS relaxation is strictly restricted to loopback (`127.0.0.1` / `localhost` / `::1`) and rejected for all remote hosts.
+- **Credential Redaction, Loopback Proxy Bypass & Strict Loopback TLS**: Strips `Bearer` tokens, URL credentials, and home-directory prefixes from errors/logs; bypasses system HTTP proxies for local loopback Antigravity RPC; restricts self-signed TLS relaxation strictly to loopback (`127.0.0.1` / `localhost` / `::1`) while enforcing standard certificate verification for all remote hosts.
 
 ## Quick Start
 
@@ -154,12 +156,13 @@ open -g "swiftbar://refreshplugin?name=ai_quota"
 | `AI_QUOTA_TOTAL_BUDGET_SEC` | `VAR_TOTAL_BUDGET_SEC` | `max(8.0, timeout + 3.0)` *(2.0–25.0)* | Hard wall-clock timeout budget for concurrent execution |
 | `AI_QUOTA_STALE_TTL_SEC` | `VAR_STALE_TTL_SEC` | `21600` *(6h, 60–604800)* | Max age (seconds) for serving stale cached quota pools before marking error |
 | `AI_QUOTA_NOTIFICATIONS_ENABLED` | `VAR_NOTIFICATIONS_ENABLED` | `true` | Master toggle for macOS tiered quota notifications |
-| `AI_QUOTA_DATA_DIR` | `VAR_DATA_DIR` | `~/.config/swiftbar-ai-quota` | Custom data directory (`token_stats.json`, `scan_cache.json`, `state_v3.json`, `config.json`, `plugin.log`) |
+| `AI_QUOTA_DATA_DIR` | `VAR_DATA_DIR` | `~/.config/swiftbar-ai-quota` | Custom data directory (`token_stats.json`, `scan_cache.json`, `state_v3.json`, `fx_rate_cache.json`, `config.json`, `plugin.log`) |
 | `AI_QUOTA_CONFIG_PATH` | — | `<AI_QUOTA_DATA_DIR>/config.json` | Override JSON configuration file path |
 | `AI_QUOTA_ALLOW_LOCAL_SELF_SIGNED_TLS` | `VAR_ALLOW_LOCAL_SELF_SIGNED_TLS` | `true` | Allow self-signed TLS **only** on loopback (`127.0.0.1` / `localhost` / `::1`) |
 | `AI_QUOTA_DEBUG_MODE` | `VAR_DEBUG_MODE` | `false` | Show daemon source label in footer & enable redacted error logging |
 | `AI_QUOTA_CA_BUNDLE` | — | *(empty)* | Optional custom PEM CA bundle path |
 | `AI_QUOTA_PYTHON` | — | *(auto-detected 3.9+)* | Explicit Python interpreter path for `plugin/ai_quota.2m.sh` |
+| `AI_QUOTA_GEMINI_BIN` | — | *(auto-detected)* | Optional explicit `gemini` CLI binary path used by `--login-gemini` |
 | `AI_QUOTA_GEMINI_CREDS_PATH` | — | `~/.gemini/oauth_creds.json` | Override Gemini CLI OAuth credentials path |
 | `AI_QUOTA_GEMINI_TOKEN_URL` | — | `https://oauth2.googleapis.com/token` | Override OAuth token endpoint for Gemini CLI auto-renewal |
 | `AI_QUOTA_GEMINI_OAUTH_CLIENT_ID` | — | *(optional)* | Optional OAuth client ID when `oauth_creds.json` omits `client_id` |
@@ -207,13 +210,19 @@ For structured tuning of stale TTL, pace analytics, macOS notifications, and opt
 - You can also mute notifications temporarily from the menu bar (`🔕 静音通知 1 小时`) or CLI (`./plugin/ai_quota.2m.sh --mute 3600` / `--unmute`).
 - Leave `gemini_oauth.client_id` / `client_secret` blank if `~/.gemini/oauth_creds.json` already contains them (or pass via `AI_QUOTA_GEMINI_OAUTH_CLIENT_ID` / `AI_QUOTA_GEMINI_OAUTH_CLIENT_SECRET`); keep `config.json` at `0600` if storing client secrets.
 
-### Customizing Token Pricing & Spending Thresholds
+### Token Cost Estimation, FX Caching & Customization
 
-All pricing and display-threshold constants are centralized at the top of `src/ai_quota/analytics/cost.py` (pure standard-library Python, no external config required):
-
-- **`MODEL_PRICING`**: Per-model rates in USD per 1M tokens (`input`, `output`, `cache_read`, `cache_write`), including a `default` fallback entry.
-- **`SOURCE_DEFAULT_MODEL`**: Maps each aggregated token source (`antigravity`, `codex`, `gemini_cli`, `legacy`) to its representative model entry in `MODEL_PRICING`.
-- **`COST_WARN_CNY` / `COST_HIGH_CNY`**: Daily CNY thresholds controlling the Today Cost headline color in the dropdown menu (default `< ¥30` green, `¥30–¥100` orange, `> ¥100` red).
+- **CNY Approximate Formatting Rules**:
+  - `0` tokens / `$0.00` → `¥0.00` (no `≈` prefix)
+  - `< ¥1` (specifically `< 0.995` before rounding) → two decimal places with `≈` (e.g., `≈¥0.48`)
+  - `>= ¥1` → rounded half-up to the nearest integer with `≈` and comma grouping (e.g., `≈¥1`, `≈¥18`, `≈¥199`, `≈¥2,317`)
+- **24h Local FX Cache & Offline Fallback**:
+  - Live USD→CNY rates are fetched from `open.er-api.com` (fallback `api.frankfurter.app`) within a `≤ 1.8s` timeout budget (`FX_TIMEOUT_SEC`) and cached atomically to `<AI_QUOTA_DATA_DIR>/fx_rate_cache.json` (`0600`) for 24 hours (`FX_CACHE_TTL_SEC`).
+  - Lookup order: fresh 24h local cache (`缓存`) → live fetch (`实时`) → expired local cache on offline/timeout (`缓存·离线`) → built-in default `DEFAULT_USD_TO_CNY = 7.25` (`内置默认`), ensuring refreshes never block or fail without network access.
+- **Customizing Pricing & Spending Thresholds (`src/ai_quota/analytics/cost.py`)**:
+  - **`MODEL_PRICING`**: Per-model rates in USD per 1M tokens (`input`, `output`, `cache_read`, `cache_write`), including a `default` fallback entry.
+  - **`SOURCE_DEFAULT_MODEL`**: Maps each aggregated token source to its representative pricing model (`antigravity` → `claude-sonnet-4`, `codex` → `gpt-5.2-codex`, `gemini_cli` → `gemini-2.5-pro`, `legacy` → `default`).
+  - **`COST_WARN_CNY` / `COST_HIGH_CNY`**: Daily CNY thresholds controlling the Today Cost headline color in the dropdown menu (default `< ¥30` green, `¥30–¥100` orange, `> ¥100` red).
 
 ## Local Verification & Testing
 
