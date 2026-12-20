@@ -193,6 +193,90 @@ class RendererAndEntryTests(unittest.TestCase):
             self.assertFalse(os.path.exists(installed_link))
             self.assertTrue(os.path.isdir(os.path.join(tmp, ".config", "swiftbar-ai-quota")))
 
+    def test_renderer_reauth_action_uses_plugin_entry_login_gemini(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_entry = os.path.join(tmp, "ai_quota.2m.sh")
+            cfg = load_config({"HOME": tmp, "AI_QUOTA_PLUGIN_ENTRY": plugin_entry})
+            now_local = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+            token_stats = {
+                "today_key": "2026-12-16",
+                "month_prefix": "2026-12",
+                "year_prefix": "2026",
+                "today": empty_bucket(),
+                "month": empty_bucket(),
+                "year": empty_bucket(),
+                "today_sources": {},
+                "month_sources": {},
+                "year_sources": {},
+                "month_days": [],
+                "year_months": [],
+                "year_active_days": 0,
+            }
+            gem_reauth = {
+                "status": "reauth_required",
+                "state": "reauth_required",
+                "error": "OAuth 凭证已过期",
+            }
+            lines = []
+            render_dashboard(cfg, now_local, token_stats, None, gem_reauth, None, emit=lines.append)
+            joined = "\n".join(lines)
+            self.assertIn(f'shell="{plugin_entry}" param1=--login-gemini terminal=true refresh=true', joined)
+            self.assertNotIn("shell=/usr/bin/env param1=gemini", joined)
+
+    def test_login_gemini_resolves_symlink_sibling_node_and_handles_missing_bin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real_bin = os.path.join(tmp, "nvm", "v22.23.5", "bin")
+            link_bin = os.path.join(tmp, "links")
+            os.makedirs(real_bin)
+            os.makedirs(link_bin)
+
+            fake_node = os.path.join(real_bin, "node")
+            with open(fake_node, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\necho 'fake-node-ok'\n")
+            os.chmod(fake_node, 0o755)
+
+            fake_gemini = os.path.join(real_bin, "gemini")
+            with open(fake_gemini, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\ncommand -v node\nnode\necho \"ARGS:$*\"\n")
+            os.chmod(fake_gemini, 0o755)
+
+            linked_gemini = os.path.join(link_bin, "gemini")
+            os.symlink(fake_gemini, linked_gemini)
+
+            # Happy/edge path: symlinked gemini whose sibling node only exists in real_bin
+            res_ok = subprocess.run(
+                [PLUGIN_SH, "--login-gemini", "--version"],
+                env={
+                    "HOME": tmp,
+                    "PATH": "/usr/bin:/bin",
+                    "AI_QUOTA_GEMINI_BIN": linked_gemini,
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            self.assertIn(os.path.realpath(fake_node), res_ok.stdout)
+            self.assertIn("fake-node-ok", res_ok.stdout)
+            self.assertIn("ARGS:--version", res_ok.stdout)
+
+            # Failure path: explicit nonexistent AI_QUOTA_GEMINI_BIN returns clear error
+            res_missing = subprocess.run(
+                [PLUGIN_SH, "--login-gemini"],
+                env={
+                    "HOME": tmp,
+                    "PATH": "/usr/bin:/bin",
+                    "AI_QUOTA_GEMINI_BIN": os.path.join(tmp, "missing-gemini"),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertNotEqual(res_missing.returncode, 0)
+            self.assertIn("gemini", (res_missing.stdout + res_missing.stderr).lower())
+
 
 if __name__ == "__main__":
     unittest.main()

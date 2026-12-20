@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # <xbar.title>AI Quota & Token Monitor (Antigravity / Gemini / Codex)</xbar.title>
-# <xbar.version>v1.2.0</xbar.version>
+# <xbar.version>v1.3.0</xbar.version>
 # <xbar.author>liuye0209</xbar.author>
 # <xbar.author.github>liuye0209</xbar.author.github>
 # <xbar.desc>Real-time quota monitor & persistent Today/Month/Year Token analytics for Antigravity, Gemini CLI, and Codex CLI</xbar.desc>
@@ -61,6 +61,106 @@ resolve_script_path() {
   dir="$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd)" || return 1
   printf '%s/%s\n' "$dir" "$(basename "$src")"
 }
+
+find_gemini() {
+  local cand=""
+  local from_path=""
+  local nvm_match=""
+
+  if [ -n "${AI_QUOTA_GEMINI_BIN:-}" ]; then
+    if [ -x "${AI_QUOTA_GEMINI_BIN}" ]; then
+      printf '%s\n' "${AI_QUOTA_GEMINI_BIN}"
+      return 0
+    fi
+    return 1
+  fi
+
+  from_path="$(command -v gemini 2>/dev/null || true)"
+  for cand in "$from_path" /opt/homebrew/bin/gemini /usr/local/bin/gemini; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+
+  if [ -n "${HOME:-}" ]; then
+    for cand in \
+      "${HOME}/.npm-global/bin/gemini" \
+      "${HOME}/.volta/bin/gemini" \
+      "${HOME}/.fnm/current/bin/gemini" \
+      "${HOME}/.local/bin/gemini"; do
+      if [ -x "$cand" ]; then
+        printf '%s\n' "$cand"
+        return 0
+      fi
+    done
+    for cand in "${HOME}"/.nvm/versions/node/*/bin/gemini; do
+      if [ -x "$cand" ]; then
+        nvm_match="$cand"
+      fi
+    done
+    if [ -n "$nvm_match" ]; then
+      printf '%s\n' "$nvm_match"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+prepend_node_dir_for_bin() {
+  local cur="$1"
+  local dir=""
+  local target=""
+  local node_dir=""
+  local hops=0
+
+  while [ "$hops" -lt 20 ]; do
+    hops=$((hops + 1))
+    dir="$(cd -P "$(dirname "$cur")" >/dev/null 2>&1 && pwd)" || break
+    if [ -x "${dir}/node" ]; then
+      node_dir="$dir"
+    fi
+    [ -L "$cur" ] || break
+    target="$(readlink "$cur")" || break
+    case "$target" in
+      /*) cur="$target" ;;
+      *) cur="${dir}/${target}" ;;
+    esac
+  done
+
+  if [ -n "$node_dir" ]; then
+    export PATH="${node_dir}:${PATH}"
+    return 0
+  fi
+
+  if ! command -v node >/dev/null 2>&1 && [ -n "${HOME:-}" ]; then
+    local cand=""
+    for cand in "${HOME}/.volta/bin/node" "${HOME}/.fnm/current/bin/node" "${HOME}"/.nvm/versions/node/*/bin/node; do
+      if [ -x "$cand" ]; then
+        node_dir="$(dirname "$cand")"
+      fi
+    done
+    if [ -n "$node_dir" ]; then
+      export PATH="${node_dir}:${PATH}"
+    fi
+  fi
+}
+
+launch_gemini() {
+  local gemini_bin=""
+  gemini_bin="$(find_gemini)" || {
+    printf '未找到可用的 Gemini CLI (gemini)。请先安装 @google/gemini-cli 或配置 AI_QUOTA_GEMINI_BIN。\n' >&2
+    return 1
+  }
+  prepend_node_dir_for_bin "$gemini_bin"
+  exec "$gemini_bin" "$@"
+}
+
+if [ "${1:-}" = "--login-gemini" ]; then
+  shift
+  launch_gemini "$@"
+  exit $?
+fi
 
 is_usable_python() {
   local bin="$1"

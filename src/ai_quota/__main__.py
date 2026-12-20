@@ -9,6 +9,7 @@ import traceback
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from .analytics.cost import DEFAULT_USD_TO_CNY, FX_TIMEOUT_SEC, FxRate, get_usd_cny_rate
 from .analytics.pace import attach_pace_reports
 from .config import Config, load_config
 from .notifier import evaluate_and_dispatch_notifications
@@ -84,6 +85,7 @@ def _empty_token_stats(now_local: datetime) -> Dict[str, Any]:
         "month_sources": {},
         "year_sources": {},
         "month_days": [],
+        "month_day_sources": {},
         "year_months": [],
         "year_active_days": 0,
     }
@@ -100,6 +102,8 @@ def run_plugin(cfg: Optional[Config] = None, emit: Callable[[str], None] = print
 
         warnings: List[str] = []
         token_stats = _empty_token_stats(now_local)
+        fx_rate = FxRate(rate=DEFAULT_USD_TO_CNY, source="default", updated_at=None)
+        fx_cache_path = os.path.join(active_cfg.data_dir, "fx_rate_cache.json")
         state = load_state_v3(active_cfg)
         provider_results: Dict[str, FetchResult] = {
             "antigravity": FetchResult("antigravity", None, ERROR_UNAVAILABLE, ""),
@@ -107,10 +111,15 @@ def run_plugin(cfg: Optional[Config] = None, emit: Callable[[str], None] = print
             "codex": FetchResult("codex", None, ERROR_UNAVAILABLE, ""),
         }
 
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="aiq")
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="aiq")
         try:
             fut_map = {
                 "tokens": executor.submit(sync_and_aggregate_token_stats, active_cfg, now_local),
+                "fx": executor.submit(
+                    get_usd_cny_rate,
+                    fx_cache_path,
+                    timeout_sec=min(FX_TIMEOUT_SEC, active_cfg.timeout_sec),
+                ),
                 "antigravity": executor.submit(
                     _invoke_provider,
                     "antigravity",
@@ -148,6 +157,8 @@ def run_plugin(cfg: Optional[Config] = None, emit: Callable[[str], None] = print
 
             for name, fut in fut_map.items():
                 if fut not in done:
+                    if name == "fx":
+                        continue
                     warnings.append(f"{name} 拉取超时 (>{active_cfg.total_budget_sec:.0f}s)")
                     if name in provider_results:
                         provider_results[name] = make_error_result(
@@ -157,6 +168,8 @@ def run_plugin(cfg: Optional[Config] = None, emit: Callable[[str], None] = print
                 try:
                     res = fut.result()
                 except Exception as exc:
+                    if name == "fx":
+                        continue
                     kind, err_txt = classify_exception(exc, home=active_cfg.home)
                     append_error_log(active_cfg.log_path, f"{name} worker failed: {err_txt}", home=active_cfg.home)
                     if name == "tokens":
@@ -167,6 +180,8 @@ def run_plugin(cfg: Optional[Config] = None, emit: Callable[[str], None] = print
 
                 if name == "tokens" and isinstance(res, dict):
                     token_stats = res
+                elif name == "fx" and isinstance(res, FxRate):
+                    fx_rate = res
                 elif name in provider_results and isinstance(res, FetchResult):
                     provider_results[name] = res
 
@@ -215,6 +230,7 @@ def run_plugin(cfg: Optional[Config] = None, emit: Callable[[str], None] = print
             codex=codex,
             warnings=warnings,
             muted_until=state.get("muted_until"),
+            fx_rate=fx_rate,
             emit=emit,
         )
         return 0

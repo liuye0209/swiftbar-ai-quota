@@ -168,7 +168,9 @@ def sync_and_aggregate_token_stats(cfg: Config, now_local: datetime) -> Dict[str
     year_sources: Dict[str, Dict[str, int]] = {}
 
     month_days: List[Tuple[str, Dict[str, int]]] = []
+    month_day_sources: Dict[str, Dict[str, Dict[str, int]]] = {}
     year_months: Dict[str, Dict[str, int]] = {}
+    year_month_sources: Dict[str, Dict[str, Dict[str, int]]] = {}
     year_active_days = 0
 
     for day_key, entry in final_daily.items():
@@ -183,6 +185,7 @@ def sync_and_aggregate_token_stats(cfg: Config, now_local: datetime) -> Dict[str
         if day_key.startswith(month_prefix + "-"):
             add_bucket(month_agg, b)
             month_days.append((day_key, b))
+            month_day_sources[day_key] = {sn: dict(sb) for sn, sb in srcs.items()}
             for sn, sb in srcs.items():
                 add_bucket(month_sources.setdefault(sn, empty_bucket()), sb)
 
@@ -191,8 +194,10 @@ def sync_and_aggregate_token_stats(cfg: Config, now_local: datetime) -> Dict[str
             year_active_days += 1
             ym = day_key[:7]
             add_bucket(year_months.setdefault(ym, empty_bucket()), b)
+            ym_srcs = year_month_sources.setdefault(ym, {})
             for sn, sb in srcs.items():
                 add_bucket(year_sources.setdefault(sn, empty_bucket()), sb)
+                add_bucket(ym_srcs.setdefault(sn, empty_bucket()), sb)
 
     persisted_payload = {
         "version": STATS_VERSION,
@@ -231,7 +236,9 @@ def sync_and_aggregate_token_stats(cfg: Config, now_local: datetime) -> Dict[str
         "month_sources": month_sources,
         "year_sources": year_sources,
         "month_days": list(reversed(month_days)),
+        "month_day_sources": month_day_sources,
         "year_months": sorted(year_months.items(), reverse=True),
+        "year_month_sources": year_month_sources,
         "year_active_days": year_active_days,
     }
 

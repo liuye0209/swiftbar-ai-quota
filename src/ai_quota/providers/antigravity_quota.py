@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..config import Config, SAFE_GUI_PATH
 from ..formatting import format_countdown, parse_iso_utc, resolve_remaining_fraction
-from ..security import build_local_tls_context
+from ..security import LOOPBACK_HOSTS, build_local_tls_context
 from .base import (
     ERROR_NONE,
     ERROR_PARSE,
@@ -62,8 +62,10 @@ def http_post_json(
     ca_bundle: Optional[str] = None,
     host: str = "127.0.0.1",
 ) -> Dict[str, Any]:
+    normalized_host = host.strip().lower()
+    url_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
     scheme = "https" if use_tls else "http"
-    url = f"{scheme}://{host}:{port}{endpoint}"
+    url = f"{scheme}://{url_host}:{port}{endpoint}"
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -80,6 +82,13 @@ def http_post_json(
         if use_tls
         else None
     )
+    if normalized_host in LOOPBACK_HOSTS:
+        handlers: List[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+        if ctx is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        opener = urllib.request.build_opener(*handlers)
+        with opener.open(req, timeout=timeout_sec) as resp:
+            return json.loads(resp.read().decode("utf-8"))
     with urllib.request.urlopen(req, timeout=timeout_sec, context=ctx) as resp:
         return json.loads(resp.read().decode("utf-8"))
 

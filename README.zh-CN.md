@@ -13,12 +13,19 @@
 ## 状态栏预览
 
 ```text
-🟢 8.46M · ♊87% 🤖100% ⚡99%
+🟢 8.46M · ≈¥18 · ♊87% 🤖100% ⚡99%
+────────────────────────────────────────────────────
+💰 今日 Token 花费
+  今日总花费  ≈$2.68 (≈¥18)                ▶（按来源花费估算明细）
+  新增输入    420K    $0.95       ≈¥6
+  缓存命中   7.88M    $1.12       ≈¥8
+  模型输出    160K    $0.61       ≈¥4
+  汇率: 1 USD ≈ 6.71 CNY (缓存)
 ────────────────────────────────────────────────────
 📊 Token 消耗统计 · 时间维度
   📅 今日  Today  │   8.46M  ·     70 次   ▶（输入 / 缓存命中率 / 输出 / 思考 / 来源分布）
-  📅 本月  Month  │  56.79M  ·    776 次   ▶（活跃天数 / 日均消耗 / 近 7 天趋势进度条）
-  📅 本年  Year   │  56.79M  ·    776 次   ▶（活跃天数 / 各月汇总趋势进度条）
+  📅 本月  Month  │  56.79M  ·    776 次  ≈$34.20 / ≈¥230  ▶（分项与来源花费 / 近 7 天趋势进度条）
+  📅 本年  Year   │  56.79M  ·    776 次  ≈$34.20 / ≈¥230  ▶（分项与来源花费 / 各月汇总趋势进度条）
 ────────────────────────────────────────────────────
 ⚡ Antigravity 实时配额 · Pro  (🟢 额度正常)
 ♊ Gemini 配额池
@@ -53,6 +60,7 @@
 - **Gemini OAuth 自动续期与一键重登（v1.2.0）**：采用无锁快路径（距过期 >300s 直接复用）与 `fcntl.flock` 双检排他锁避免并发刷新触发 Token Rotation 作废；HTTP 401 自动触发单次强制刷新重试；无损 `0600` 原子回写原凭据文件；遇到 `invalid_grant` 自动开启 6 小时熔断（检测到本地凭据更新立即自动解熔断），并在下拉菜单顶部提供一键重新登录入口。
 - **消耗速率与触顶 ETA 预测（v1.2.0）**：仅基于 `ok` 新鲜结果维护每 Pool 最多 60 条环形采样，遇窗口重置自动截断旧样本，以 30 分钟回溯内最早有效点（`>=300s` 且增量 `>=1.0%`）过滤量化抖动；单样本冷启动即可提供均匀消耗基准线，预计早于重置触顶（`at_risk`）时直接提示预计触顶倒计时。
 - **macOS 分级通知与一键静音（v1.2.0）**：按 `provider + pool_id` 独立维护带回滞状态机（预警 80% / 危急 95% 或 ETA ≤15m / 触顶 100% / 耗尽后新窗口恢复通知），支持冷却时间、同日及跨午夜勿扰时段，优先调用 `terminal-notifier`（含 Homebrew 路径显式探测）或参数防注入的 `osascript`（`on run argv`），并在菜单栏底部提供一键“静音 1 小时 / 取消静音”。
+- **今日 / 本月 / 本年美元与人民币估算花费（v1.3.0）**：按来源及 `input` / `cache_read` / `cache_write` / `output` 分别估算 Token 花费（含兜底单价），自动拉取公开 USD→CNY 汇率并在本地缓存 24 小时（短超时 ≤ 1.8s，断网自动回退旧缓存或内置 `7.25` 默认值）；人民币统一采用约等于风格（`¥0.00` / `≈¥0.48` / `≈¥199` / `≈¥2,317`），顶部栏紧凑追加 `≈¥` 金额且不覆盖原有配额状态色，下拉菜单顶部新增「💰 今日 Token 花费」分级变色面板，并在本月、本年及历史每日/各月记录中同步对齐展示 USD / CNY 花费。
 
 ## 架构与工程安全设计
 
@@ -69,7 +77,7 @@ swiftbar-ai-quota/
 │   ├── storage.py               # 旧数据平滑迁移、flock 串行 state_v3.json、按 Pool 陈旧保底与 60 条环形采样
 │   ├── notifier.py              # 按 Pool 回滞通知状态机、勿扰时段、terminal-notifier / osascript argv 安全分发
 │   ├── auth/                    # 双检 flock Gemini OAuth 自动续期、6 小时熔断与无损 0600 回写
-│   ├── analytics/               # 纯函数消耗速率与触顶 ETA 预测模块
+│   ├── analytics/               # 纯函数消耗速率/ETA 预测与 USD/CNY Token 花费估算（含 24h 汇率缓存）
 │   ├── collectors/              # 本地 SQLite / JSON 采集器（Antigravity、Codex CLI、Gemini CLI）
 │   ├── providers/               # 统一 FetchResult 配额拉取器与错误信息脱敏
 │   └── renderer.py              # SwiftBar v2 协议渲染器（陈旧角标、Pace ETA、一键重登与静音动作）
@@ -84,7 +92,7 @@ swiftbar-ai-quota/
 - **零第三方依赖与纯 Python Protobuf 解码器**：完全基于 Python 3.9+ 标准库构建，内置轻量 Protobuf Wire 解码器解析本地遥测，免去虚拟环境与 `pip` 依赖维护。
 - **4 路并发拉取与硬超时预算**：通过 `ThreadPoolExecutor` 并发执行本地 Token 聚合与 3 个配额数据源，受 `AI_QUOTA_TOTAL_BUDGET_SEC`（默认 `8.0s`）硬预算保护，避免单源卡顿拖慢菜单栏刷新。
 - **GUI 极简 `$PATH` / UTF-8 防护与 Python 安全探测**：入口脚本通过 `<swiftbar.environment>` 与运行期 `export` 补全系统路径及 UTF-8（设置 `PYTHONDONTWRITEBYTECODE=1`）；探测 `/usr/bin/python3` 前先检验 `xcode-select -p`，彻底规避 Command Line Tools 弹窗。
-- **严格本地权限控制（`0700` / `0600`）**：运行期数据存放在 `~/.config/swiftbar-ai-quota`（`0700`），`token_stats.json`、`scan_cache.json`、`state_v3.json`、`quota_snapshot.json`、锁文件与日志均通过原子写入并以 `0600` 仅属主可读写落盘。
+- **严格本地权限控制（`0700` / `0600`）**：运行期数据存放在 `~/.config/swiftbar-ai-quota`（`0700`），`token_stats.json`、`scan_cache.json`、`state_v3.json`、`quota_snapshot.json`、`fx_rate_cache.json`、锁文件与日志均通过原子写入并以 `0600` 仅属主可读写落盘。
 - **缓存键 SHA-256 脱敏（零路径泄露）**：`scan_cache.json` 使用 `sha256:` 哈希作为键名，不落盘任何本机用户名或会话绝对路径。
 - **凭据脱敏与回环限定 TLS**：自动剥离 `Bearer` 令牌、代理 URL 凭据与家目录前缀；自签名 TLS 放宽严格限定于回环地址（`127.0.0.1` / `localhost` / `::1`），外网 HTTPS 请求始终强制标准证书校验。
 
@@ -194,6 +202,14 @@ open -g "swiftbar://refreshplugin?name=ai_quota"
 - 将 `"quiet_hours"` 设为 `null` 或 `[]` 可关闭勿扰时段；同时支持跨午夜（`["23:00", "08:00"]`）与同日（`["12:00", "14:00"]`）区间。
 - 除菜单栏一键点击「🔕 静音通知 1 小时」外，也支持命令行直接控制：`./plugin/ai_quota.2m.sh --mute 3600`（静音指定秒数）与 `./plugin/ai_quota.2m.sh --unmute`（取消静音）。
 - 若 `~/.gemini/oauth_creds.json` 本身已包含 `client_id` / `client_secret`，则 `gemini_oauth` 可留空或省略；若在 `config.json` 中填写客户端密钥，建议保持该文件权限为 `0600`。
+
+### 自定义 Token 单价与消费警示色阈值
+
+单价映射与消费警示色常量集中定义在 `src/ai_quota/analytics/cost.py` 文件顶部，按需修改即可即时生效：
+
+- **`MODEL_PRICING`**：各模型单价表（单位：美元 / 百万 Tokens，细分 `input`、`output`、`cache_read`、`cache_write`），并内置 `default` 兜底单价。
+- **`SOURCE_DEFAULT_MODEL`**：配置各聚合来源（`antigravity`、`codex`、`gemini_cli`、`legacy`）对应的默认计费模型。
+- **`COST_WARN_CNY` / `COST_HIGH_CNY`**：下拉菜单「今日总花费」主行的每日人民币消费档位变色阈值（默认 `< ¥30` 绿、`¥30~¥100` 橙、`> ¥100` 红）。
 
 ## 本地验证与测试
 

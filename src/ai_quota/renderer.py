@@ -6,6 +6,16 @@ import os
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .analytics.cost import (
+    DEFAULT_USD_TO_CNY,
+    CostBreakdown,
+    FxRate,
+    calculate_sources_cost,
+    cost_tier_color,
+    format_cny,
+    format_usd,
+    usd_to_cny,
+)
 from .analytics.pace import PaceReport, format_duration_compact
 from .config import Config
 from .formatting import (
@@ -54,6 +64,83 @@ def format_token_tooltip(period_label: str, bucket: Dict[str, int], extra: str =
     return safe_tooltip(" · ".join(parts))
 
 
+_SOURCE_LABELS: Dict[str, str] = {
+    "antigravity": "Antigravity",
+    "codex": "Codex CLI",
+    "gemini_cli": "Gemini CLI",
+    "legacy": "历史存档",
+}
+
+
+def render_today_cost_section(
+    today_b: Dict[str, int],
+    today_sources: Optional[Dict[str, Dict[str, int]]],
+    fx_rate: FxRate,
+    emit: Callable[[str], None] = print,
+) -> None:
+    """Render the top-of-menu Today Token Cost card with aligned USD/CNY breakdown."""
+    today_cost, per_source = calculate_sources_cost(today_b, today_sources)
+    today_cny = usd_to_cny(today_cost.total_usd, fx_rate.rate)
+    est_prefix = "≈" if today_cost.is_estimated else ""
+
+    emit(f"💰 今日 Token 花费 | {FONT_HEADER} color={COLOR_ACCENT_PURPLE}")
+    emit(
+        f"  今日总花费  {est_prefix}{format_usd(today_cost.total_usd)} ({format_cny(today_cny)}) | {FONT_MONO} trim=false color={cost_tier_color(today_cny)}"
+    )
+
+    if per_source and today_sources:
+        active_sources = [
+            (sn, per_source[sn], today_sources[sn])
+            for sn in per_source
+            if sn in today_sources and today_sources[sn].get("total", 0) > 0
+        ]
+        if active_sources:
+            emit(f"--📦 按来源花费估算 | {FONT_SUBHEADER} color={COLOR_MUTED}")
+            for sn, sc, sb in sorted(active_sources, key=lambda item: item[1].total_usd, reverse=True):
+                lbl = safe_str(_SOURCE_LABELS.get(sn, sn))
+                sc_cny = usd_to_cny(sc.total_usd, fx_rate.rate)
+                emit(
+                    f"--  {lbl:<12} {format_tokens_short(sb['total']):>7}  {format_usd(sc.total_usd):>8}  {format_cny(sc_cny):>9}  [{sc.model_key}] | {FONT_MONO_SM} trim=false color={COLOR_PRIMARY}"
+                )
+
+    total_tok = today_b.get("total", 0)
+    if total_tok > 0:
+        rows: List[Tuple[str, int, float]] = [
+            ("新增输入", today_b.get("input", 0), today_cost.input_usd),
+        ]
+        if today_b.get("cache_read", 0) > 0:
+            rows.append(("缓存命中", today_b.get("cache_read", 0), today_cost.cache_read_usd))
+        if today_b.get("cache_write", 0) > 0:
+            rows.append(("缓存写入", today_b.get("cache_write", 0), today_cost.cache_write_usd))
+        rows.append(("模型输出", today_b.get("output", 0), today_cost.output_usd))
+        if today_cost.unclassified_usd > 0.0:
+            comp_sum = (
+                today_b.get("input", 0)
+                + today_b.get("output", 0)
+                + today_b.get("cache_read", 0)
+                + today_b.get("cache_write", 0)
+            )
+            rows.append(("兜底估算", max(0, total_tok - comp_sum), today_cost.unclassified_usd))
+
+        for label, tok_cnt, usd_val in rows:
+            cny_val = usd_to_cny(usd_val, fx_rate.rate)
+            emit(
+                f"  {label}  {format_tokens_short(tok_cnt):>7}  {format_usd(usd_val):>8}  {format_cny(cny_val):>9} | {FONT_MONO} trim=false color={COLOR_PRIMARY}"
+            )
+    else:
+        emit(f"  今日暂无 Token 消耗 | {FONT_MONO_SM} trim=false color={COLOR_MUTED}")
+
+    emit(
+        f"  汇率: 1 USD ≈ {fx_rate.rate:.2f} CNY ({fx_rate.label()}) | {FONT_MONO_SM} trim=false color={COLOR_MUTED}"
+    )
+    emit("---")
+
+
+def _format_cost_pair(cost: CostBreakdown, fx_rate: FxRate) -> str:
+    est = "≈" if cost.is_estimated else ""
+    return f"{est}{format_usd(cost.total_usd)} / {format_cny(usd_to_cny(cost.total_usd, fx_rate.rate))}"
+
+
 def render_token_period_submenu(
     period_title: str,
     bucket: Dict[str, int],
@@ -62,6 +149,10 @@ def render_token_period_submenu(
     active_days: Optional[int] = None,
     daily_rows: Optional[List[Tuple[str, Dict[str, int]]]] = None,
     monthly_rows: Optional[List[Tuple[str, Dict[str, int]]]] = None,
+    fx_rate: Optional[FxRate] = None,
+    daily_sources: Optional[Dict[str, Dict[str, Dict[str, int]]]] = None,
+    monthly_sources: Optional[Dict[str, Dict[str, Dict[str, int]]]] = None,
+    show_cost: bool = False,
 ) -> None:
     """Render exact token breakdown & history submenus under Today / Month / Year."""
     total = bucket["total"]
@@ -74,22 +165,47 @@ def render_token_period_submenu(
 
     total_in_ctx = inp + cache_read + cache_write
     hit_rate = (cache_read / total_in_ctx * 100.0) if total_in_ctx > 0 else 0.0
+    active_fx = fx_rate if fx_rate is not None else FxRate(rate=DEFAULT_USD_TO_CNY, source="default")
+    period_cost, per_source = calculate_sources_cost(bucket, sources) if show_cost else (None, {})
+
+    def _cost_cols(usd_val: float) -> str:
+        return f"  {format_usd(usd_val):>9}  {format_cny(usd_to_cny(usd_val, active_fx.rate)):>9}"
 
     emit(f"--{safe_str(period_title)} 精确明细 | {FONT_SUBHEADER} color={COLOR_ACCENT_PURPLE}")
-    emit(f"--🔢 精确总计  {total:>14,} tokens | {FONT_MONO} color={COLOR_PRIMARY}")
-    emit(f"--📥 新增输入  {inp:>14,} tokens | {FONT_MONO_SM} color={COLOR_MUTED}")
-    if cache_read > 0:
+    if show_cost and period_cost is not None:
         emit(
-            f"--⚡ 缓存命中  {cache_read:>14,} tokens  ({hit_rate:4.1f}%) | {FONT_MONO_SM} color={COLOR_ACCENT_GREEN}"
+            f"--🔢 精确总计  {total:>14,} tokens  {_format_cost_pair(period_cost, active_fx)} | {FONT_MONO} trim=false color={COLOR_PRIMARY}"
         )
-    if cache_write > 0:
-        emit(f"--💾 缓存写入  {cache_write:>14,} tokens | {FONT_MONO_SM} color={COLOR_MUTED}")
-    if reasoning > 0:
         emit(
-            f"--📤 模型输出  {out:>14,} tokens  (含思考 {reasoning:,}) | {FONT_MONO_SM} color={COLOR_MUTED}"
+            f"--📥 新增输入  {inp:>14,} tokens{_cost_cols(period_cost.input_usd)} | {FONT_MONO_SM} trim=false color={COLOR_MUTED}"
+        )
+        if cache_read > 0:
+            emit(
+                f"--⚡ 缓存命中  {cache_read:>14,} tokens{_cost_cols(period_cost.cache_read_usd)}  ({hit_rate:4.1f}%) | {FONT_MONO_SM} trim=false color={COLOR_ACCENT_GREEN}"
+            )
+        if cache_write > 0:
+            emit(
+                f"--💾 缓存写入  {cache_write:>14,} tokens{_cost_cols(period_cost.cache_write_usd)} | {FONT_MONO_SM} trim=false color={COLOR_MUTED}"
+            )
+        rsn_suffix = f"  (含思考 {reasoning:,})" if reasoning > 0 else ""
+        emit(
+            f"--📤 模型输出  {out:>14,} tokens{_cost_cols(period_cost.output_usd)}{rsn_suffix} | {FONT_MONO_SM} trim=false color={COLOR_MUTED}"
         )
     else:
-        emit(f"--📤 模型输出  {out:>14,} tokens | {FONT_MONO_SM} color={COLOR_MUTED}")
+        emit(f"--🔢 精确总计  {total:>14,} tokens | {FONT_MONO} color={COLOR_PRIMARY}")
+        emit(f"--📥 新增输入  {inp:>14,} tokens | {FONT_MONO_SM} color={COLOR_MUTED}")
+        if cache_read > 0:
+            emit(
+                f"--⚡ 缓存命中  {cache_read:>14,} tokens  ({hit_rate:4.1f}%) | {FONT_MONO_SM} color={COLOR_ACCENT_GREEN}"
+            )
+        if cache_write > 0:
+            emit(f"--💾 缓存写入  {cache_write:>14,} tokens | {FONT_MONO_SM} color={COLOR_MUTED}")
+        if reasoning > 0:
+            emit(
+                f"--📤 模型输出  {out:>14,} tokens  (含思考 {reasoning:,}) | {FONT_MONO_SM} color={COLOR_MUTED}"
+            )
+        else:
+            emit(f"--📤 模型输出  {out:>14,} tokens | {FONT_MONO_SM} color={COLOR_MUTED}")
     emit(f"--🔁 请求次数  {reqs:>14,} 次 | {FONT_MONO_SM} color={COLOR_MUTED}")
 
     if active_days is not None and active_days > 0:
@@ -101,18 +217,18 @@ def render_token_period_submenu(
     if len(sources) > 1:
         emit("-----")
         emit(f"--📦 来源分布 | {FONT_SUBHEADER} color={COLOR_MUTED}")
-        src_labels = {
-            "antigravity": "Antigravity",
-            "codex": "Codex CLI",
-            "gemini_cli": "Gemini CLI",
-            "legacy": "历史存档",
-        }
         for sn, sb in sorted(sources.items(), key=lambda kv: kv[1]["total"], reverse=True):
-            lbl = safe_str(src_labels.get(sn, sn))
+            lbl = safe_str(_SOURCE_LABELS.get(sn, sn))
             pct = (sb["total"] / total * 100.0) if total > 0 else 0.0
-            emit(
-                f"--  {lbl:<12} {format_tokens_short(sb['total']):>7}  ({sb['total']:,} · {pct:4.1f}%) | {FONT_MONO_SM} trim=false color={COLOR_PRIMARY}"
-            )
+            if show_cost:
+                sc = per_source.get(sn) or calculate_sources_cost(sb, {sn: sb})[0]
+                emit(
+                    f"--  {lbl:<12} {format_tokens_short(sb['total']):>7}  ({pct:4.1f}%){_cost_cols(sc.total_usd)} | {FONT_MONO_SM} trim=false color={COLOR_PRIMARY}"
+                )
+            else:
+                emit(
+                    f"--  {lbl:<12} {format_tokens_short(sb['total']):>7}  ({sb['total']:,} · {pct:4.1f}%) | {FONT_MONO_SM} trim=false color={COLOR_PRIMARY}"
+                )
 
     if daily_rows:
         emit("-----")
@@ -123,8 +239,11 @@ def render_token_period_submenu(
             rel_pct = (db["total"] / max_day * 100.0) if max_day > 0 else 0.0
             bar = progress_bar(rel_pct, width=6)
             short = format_tokens_short(db["total"])
+            day_srcs = daily_sources.get(day_str) if isinstance(daily_sources, dict) else None
+            day_cost, _ = calculate_sources_cost(db, day_srcs)
+            cost_suffix = f"  {_format_cost_pair(day_cost, active_fx)}"
             emit(
-                f"--  {day_str}  {bar}  {short:>7}  ({db['total']:,}) | {FONT_MONO_SM} trim=false color={COLOR_PRIMARY}"
+                f"--  {day_str}  {bar}  {short:>7}  ({db['total']:,}){cost_suffix} | {FONT_MONO_SM} trim=false color={COLOR_PRIMARY}"
             )
 
     if monthly_rows:
@@ -135,8 +254,14 @@ def render_token_period_submenu(
             rel_pct = (mb["total"] / max_mon * 100.0) if max_mon > 0 else 0.0
             bar = progress_bar(rel_pct, width=6)
             short = format_tokens_short(mb["total"])
+            if show_cost:
+                mon_srcs = monthly_sources.get(ym_str) if isinstance(monthly_sources, dict) else None
+                mon_cost, _ = calculate_sources_cost(mb, mon_srcs)
+                cost_suffix = f"  {_format_cost_pair(mon_cost, active_fx)}"
+            else:
+                cost_suffix = ""
             emit(
-                f"--  {ym_str}     {bar}  {short:>7}  ({mb['total']:,}) | {FONT_MONO_SM} trim=false color={COLOR_PRIMARY}"
+                f"--  {ym_str}     {bar}  {short:>7}  ({mb['total']:,}){cost_suffix} | {FONT_MONO_SM} trim=false color={COLOR_PRIMARY}"
             )
 
 
@@ -465,26 +590,40 @@ def render_dashboard(
     codex: Optional[Dict[str, Any]],
     warnings: Optional[List[str]] = None,
     muted_until: Optional[str] = None,
+    fx_rate: Optional[FxRate] = None,
     emit: Callable[[str], None] = print,
 ) -> None:
     quota_parts, min_headline = compute_headline_summary(ag, gemini_cli, codex)
+    active_fx = fx_rate if fx_rate is not None else FxRate(rate=DEFAULT_USD_TO_CNY, source="default")
 
     # --- Menu Bar Title Line (before ---) ---
-    today_tok_short = format_tokens_short(token_stats["today"]["total"])
+    today_b = token_stats["today"]
+    month_b = token_stats["month"]
+    year_b = token_stats["year"]
+    today_cost, _ = calculate_sources_cost(today_b, token_stats.get("today_sources"))
+    month_cost, _ = calculate_sources_cost(month_b, token_stats.get("month_sources"))
+    year_cost, _ = calculate_sources_cost(year_b, token_stats.get("year_sources"))
+    today_cny = usd_to_cny(today_cost.total_usd, active_fx.rate)
+    today_cost_str = _format_cost_pair(today_cost, active_fx)
+    month_cost_str = _format_cost_pair(month_cost, active_fx)
+    year_cost_str = _format_cost_pair(year_cost, active_fx)
+    today_tok_short = format_tokens_short(today_b["total"])
     dot = status_dot(min_headline)
     quota_str = " ".join(quota_parts) if quota_parts else "--"
-    title_text = f"{dot} {today_tok_short} · {quota_str}"
+    title_text = f"{dot} {today_tok_short} · {format_cny(today_cny)} · {quota_str}"
     t_color = title_text_color(min_headline)
     title_tip = safe_tooltip(
-        f"今日 Token: {token_stats['today']['total']:,} · 本月: {token_stats['month']['total']:,} · 本年: {token_stats['year']['total']:,}"
+        f"今日 Token: {today_b['total']:,} ({today_cost_str}) · 本月: {month_b['total']:,} ({month_cost_str}) · 本年: {year_b['total']:,} ({year_cost_str})"
     )
     emit(f'{safe_str(title_text)} | {FONT_MONO} color={t_color} tooltip="{title_tip}"')
     emit("---")
 
+    entry_param = escape_swiftbar_param(cfg.plugin_entry_path)
+
     if cfg.enable_gemini_oauth and gemini_cli and gemini_cli.get("state") == "reauth_required":
         err = safe_str(redact_sensitive_text(str(gemini_cli.get("error") or "凭证已过期"), cfg.home, max_len=60))
         emit(
-            f'🔑 Gemini CLI 需重新登录 ({err}) · 点击一键重新授权 | shell=/usr/bin/env param1=gemini terminal=true refresh=true {FONT_SUBHEADER} color={COLOR_CRITICAL_RED}'
+            f'🔑 Gemini CLI 需重新登录 ({err}) · 点击一键重新授权 | shell="{entry_param}" param1=--login-gemini terminal=true refresh=true {FONT_SUBHEADER} color={COLOR_CRITICAL_RED}'
         )
         emit("---")
 
@@ -493,12 +632,11 @@ def render_dashboard(
             emit(f"⚠️ {safe_str(redact_sensitive_text(w, cfg.home, max_len=100))} | {FONT_UI} color={COLOR_WARN_ORANGE}")
         emit("---")
 
+    # --- Card 0: Today Token Cost (USD + CNY) ---
+    render_today_cost_section(today_b, token_stats.get("today_sources"), active_fx, emit=emit)
+
     # --- Card 1: Token Analytics (Today / This Month / This Year) ---
     emit(f"📊 Token 消耗统计 · 时间维度 | {FONT_HEADER} color={COLOR_ACCENT_PURPLE}")
-
-    today_b = token_stats["today"]
-    month_b = token_stats["month"]
-    year_b = token_stats["year"]
 
     today_short = format_tokens_short(today_b["total"])
     today_tip = format_token_tooltip(f"今日 ({token_stats['today_key']})", today_b)
@@ -517,10 +655,10 @@ def render_dashboard(
     month_tip = format_token_tooltip(
         f"本月 ({token_stats['month_prefix']})",
         month_b,
-        extra=f"活跃 {month_days_cnt} 天",
+        extra=f"活跃 {month_days_cnt} 天 · {month_cost_str}",
     )
     emit(
-        f'  📅 本月  Month  │ {month_short:>7}  · {month_b["requests"]:>6,} 次 | {FONT_MONO} trim=false color={COLOR_PRIMARY} tooltip="{month_tip}"'
+        f'  📅 本月  Month  │ {month_short:>7}  · {month_b["requests"]:>6,} 次  {month_cost_str} | {FONT_MONO} trim=false color={COLOR_PRIMARY} tooltip="{month_tip}"'
     )
     render_token_period_submenu(
         f"📅 本月 ({token_stats['month_prefix']})",
@@ -529,6 +667,9 @@ def render_dashboard(
         emit=emit,
         active_days=month_days_cnt,
         daily_rows=token_stats["month_days"],
+        fx_rate=active_fx,
+        daily_sources=token_stats.get("month_day_sources"),
+        show_cost=True,
     )
 
     year_short = format_tokens_short(year_b["total"])
@@ -536,10 +677,10 @@ def render_dashboard(
     year_tip = format_token_tooltip(
         f"本年 ({token_stats['year_prefix']})",
         year_b,
-        extra=f"活跃 {year_days_cnt} 天",
+        extra=f"活跃 {year_days_cnt} 天 · {year_cost_str}",
     )
     emit(
-        f'  📅 本年  Year   │ {year_short:>7}  · {year_b["requests"]:>6,} 次 | {FONT_MONO} trim=false color={COLOR_PRIMARY} tooltip="{year_tip}"'
+        f'  📅 本年  Year   │ {year_short:>7}  · {year_b["requests"]:>6,} 次  {year_cost_str} | {FONT_MONO} trim=false color={COLOR_PRIMARY} tooltip="{year_tip}"'
     )
     render_token_period_submenu(
         f"📅 本年 ({token_stats['year_prefix']})",
@@ -548,6 +689,9 @@ def render_dashboard(
         emit=emit,
         active_days=year_days_cnt,
         monthly_rows=token_stats["year_months"],
+        fx_rate=active_fx,
+        monthly_sources=token_stats.get("year_month_sources"),
+        show_cost=True,
     )
 
     emit("---")
@@ -562,7 +706,6 @@ def render_dashboard(
     emit(f"🕒 更新于 {local_time_str}{src_note} | {FONT_MONO_SM} color={COLOR_MUTED}")
     emit(f"🔄 立即刷新 | refresh=true {FONT_UI}")
 
-    entry_param = escape_swiftbar_param(cfg.plugin_entry_path)
     muted_dt = parse_iso_utc(muted_until) if muted_until else None
     now_cmp = (
         now_local.astimezone(muted_dt.tzinfo)
